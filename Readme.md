@@ -1,8 +1,12 @@
-DCS Real-Time Telemetry and After-Action Review System
+[!WARNING]
+EXPERIMENTAL SOFTWARE — USE AT YOUR OWN RISK
+dcs_aar is currently in active, experimental development. By downloading, compiling, running, or modifying any part of this code, you acknowledge and agree that you are solely responsible for what you do with it and whatever happens as a result.
+Whether this software causes a system crash, corrupts your files, triggers World War III, or causes your refrigerator to go ballistic, the author(s) assume zero responsibility and accept no liability whatsoever for any direct, indirect, incidental, or catastrophic damages.
+This software is provided "AS IS", without warranties of any kind. See the LICENSE file for full legal terms and non-commercial restrictions.
 
 ======================================================
 
-Experimental software -> use at your own risk"
+DCS Real-Time Telemetry and After-Action Review System
 
 ======================================================
 
