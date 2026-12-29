@@ -1,4 +1,9 @@
 DCS Real-Time Telemetry and After-Action Review System
+
+======================================================
+
+Experimental software -> use at your own risk"
+
 ======================================================
 
 1\. System design
