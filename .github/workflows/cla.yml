@@ -24,4 +24,4 @@ jobs:
           path-to-signatures: 'signatures/version1/cla.json'
           path-to-document: 'https://github.com/Dragonius/dcs_aar/blob/main/CLA.md'
           branch: 'cla-signatures'
-          allowlist: 'Dragonius,bot*'
+          allowlist: 'bot*'
