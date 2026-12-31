@@ -1,3 +1,12 @@
 {
-   "signedContributors": []
+  "signedContributors": [
+    {
+      "name": "Dragonius",
+      "id": 11242683,
+      "comment_id": 8247413590,
+      "created_at": "2026-12-31T07:17:57Z",
+      "repoId": 1516435292,
+      "pullRequestNo": 4
+    }
+  ]
 }
