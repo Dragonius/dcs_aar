@@ -1,0 +1,4305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DCS_monitor_daft_chatgpt</title>
+<style>
+body {
+    max-width: 800px;
+    margin: 40px auto;
+    padding: 0 20px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.6;
+    color: #222;
+}
+pre {
+    background: #f5f5f5;
+    padding: 10px;
+    overflow-x: auto;
+    border-radius: 4px;
+}
+code {
+    background: #f5f5f5;
+    padding: 2px 4px;
+    border-radius: 3px;
+}
+pre code {
+    background: none;
+    padding: 0;
+}
+table {
+    border-collapse: collapse;
+    width: 100%;
+}
+th, td {
+    border: 1px solid #ddd;
+    padding: 8px;
+}
+th {
+    background: #f5f5f5;
+}
+img {
+    max-width: 100%;
+}
+</style>
+</head>
+<body>
+<h1>DCS Real-Time Telemetry and After-Action Review System</h1>
+<h2>1. System design</h2>
+<p>The system has three parts.</p>
+<pre><code class="language-text">                         DCS DEDICATED SERVER
+                    ┌──────────────────────────┐
+                    │                          │
+                    │     DCS Mission Lua      │
+                    │                          │
+                    │  - aircraft discovery    │
+                    │  - position              │
+                    │  - heading               │
+                    │  - velocity              │
+                    │  - player                 │
+                    │  - weapon events         │
+                    │  - hit events             │
+                    │  - kill/death events     │
+                    │  - takeoff/landing       │
+                    │                          │
+                    └────────────┬─────────────┘
+                                 │
+                                 │ UDP
+                                 │ port 30100
+                                 ▼
+                    ┌──────────────────────────┐
+                    │      Node.js Collector   │
+                    │                          │
+                    │  - receive UDP           │
+                    │  - validate JSON         │
+                    │  - identify mission      │
+                    │  - map DCS unit IDs      │
+                    │  - map weapon IDs        │
+                    │  - batch SQL writes      │
+                    │  - calculate packet loss │
+                    └────────────┬─────────────┘
+                                 │
+                                 │ MySQL protocol
+                                 ▼
+                    ┌──────────────────────────┐
+                    │        MariaDB           │
+                    │                          │
+                    │  missions                │
+                    │  units                   │
+                    │  players                 │
+                    │  weapons                 │
+                    │  weapon_events           │
+                    │  unit_state               │
+                    │  unit_state_history      │
+                    └────────────┬─────────────┘
+                                 │
+                                 │ TCP 3306
+                                 ▼
+                    ┌──────────────────────────┐
+                    │         Grafana           │
+                    │                          │
+                    │  live aircraft map       │
+                    │  aircraft tracks         │
+                    │  weapons                  │
+                    │  hits                     │
+                    │  kills                    │
+                    │  player AAR               │
+                    │  mission statistics       │
+                    └──────────────────────────┘
+</code></pre>
+<p>Grafana has built-in MySQL support. It also supports MariaDB. The Geomap panel can use latitude and longitude data and can draw routes.</p>
+<p>The DCS server only sends UDP packets.</p>
+<p>The database and Grafana can run on another computer.</p>
+<p>Example network:</p>
+<pre><code class="language-text">DCS SERVER
+192.168.10.10
+
+        UDP 30100
+             │
+             ▼
+
+DATA SERVER
+192.168.10.20
+
+MariaDB :3306
+Node.js UDP :30100
+Grafana :3000
+</code></pre>
+<hr />
+<h1>PART 1 — GET THE DATA FROM DCS</h1>
+<h2>2. DCS data source</h2>
+<p>The DCS Mission Scripting environment provides:</p>
+<ul>
+<li>units</li>
+<li>groups</li>
+<li>positions</li>
+<li>orientation</li>
+<li>velocity</li>
+<li>coalition</li>
+<li>country</li>
+<li>player name</li>
+<li>weapon objects</li>
+<li>weapon events</li>
+<li>hit events</li>
+<li>death events</li>
+<li>takeoff</li>
+<li>landing</li>
+<li>engine events</li>
+<li>mission events</li>
+</ul>
+<p><code>Group:getUnits()</code> returns the units currently present in a group. <code>coalition.getGroups()</code> can return groups by category. Aircraft groups use <code>Group.Category.AIRPLANE</code>.</p>
+<p>For position:</p>
+<pre><code class="language-lua">local point = unit:getPoint()
+</code></pre>
+<p>DCS uses:</p>
+<pre><code class="language-text">point.x = map X
+point.y = altitude
+point.z = map Z
+</code></pre>
+<p>DCS can also convert the point to latitude and longitude with:</p>
+<pre><code class="language-lua">coord.LOtoLL(point)
+</code></pre>
+<p>This returns latitude, longitude and altitude.</p>
+<p>For heading:</p>
+<pre><code class="language-lua">local position = unit:getPosition()
+local heading = math.atan2(position.x.z, position.x.x)
+</code></pre>
+<p>The <code>x</code> orientation vector points forward. This is the standard DCS method for calculating heading.</p>
+<hr />
+<h1>3. DCS ID rules</h1>
+<p>Use these IDs separately.</p>
+<h3>Aircraft</h3>
+<pre><code class="language-text">unit_id
+</code></pre>
+<p>comes from:</p>
+<pre><code class="language-lua">unit:getID()
+</code></pre>
+<p>This is the DCS mission unit ID.</p>
+<p>Also store:</p>
+<pre><code class="language-text">object_id
+</code></pre>
+<p>from:</p>
+<pre><code class="language-lua">unit:getObjectID()
+</code></pre>
+<p>or the object's <code>id_</code> value.</p>
+<p>The DCS documentation describes <code>getID()</code> as the unique mission ID. It describes <code>getObjectID()</code> as the runtime object ID.</p>
+<h3>Weapon</h3>
+<p>A weapon is a different object.</p>
+<p>A weapon can be:</p>
+<ul>
+<li>missile</li>
+<li>bomb</li>
+<li>rocket</li>
+<li>shell</li>
+</ul>
+<p>The weapon object provides:</p>
+<pre><code class="language-lua">weapon:getTypeName()
+weapon:getDesc()
+weapon:getPoint()
+weapon:getPosition()
+weapon:getVelocity()
+</code></pre>
+<p>The weapon object also has a runtime object ID in its <code>id_</code> field.</p>
+<p>For this system, store:</p>
+<pre><code class="language-text">mission_id
+weapon_object_id
+type_name
+display_name
+</code></pre>
+<p>Do not use only <code>type_name</code> as the weapon identity.</p>
+<p>For example:</p>
+<pre><code class="language-text">AIM-120C
+</code></pre>
+<p>identifies the weapon type.</p>
+<p>It does not identify one particular AIM-120C missile.</p>
+<hr />
+<h1>4. Weapon events</h1>
+<p>DCS has:</p>
+<pre><code class="language-text">S_EVENT_SHOT
+S_EVENT_HIT
+S_EVENT_SHOOTING_START
+S_EVENT_SHOOTING_END
+S_EVENT_KILL
+S_EVENT_DEAD
+S_EVENT_UNIT_LOST
+S_EVENT_TAKEOFF
+S_EVENT_LAND
+S_EVENT_CRASH
+S_EVENT_BIRTH
+S_EVENT_ENGINE_STARTUP
+S_EVENT_ENGINE_SHUTDOWN
+S_EVENT_WEAPON_DROP
+</code></pre>
+<p>The shot event contains:</p>
+<pre><code class="language-lua">event.initiator
+event.weapon
+</code></pre>
+<p>The hit event contains:</p>
+<pre><code class="language-lua">event.initiator
+event.weapon
+event.target
+</code></pre>
+<p>DCS notes that in multiplayer a weapon object can sometimes be missing from a hit event because of timing or desynchronization. The collector therefore must allow <code>weapon_id</code> to be NULL.</p>
+<p>The <code>S_EVENT_SHOOTING_START</code> event is useful for cannon and machine-gun activity. <code>S_EVENT_SHOT</code> does not cover all high-rate gun fire.</p>
+<hr />
+<h1>5. MissionScripting.lua</h1>
+<p>DCS sanitizes the mission scripting environment.</p>
+<p>This can prevent:</p>
+<pre><code class="language-lua">require()
+io
+lfs
+</code></pre>
+<p>from being used by mission scripts.</p>
+<p>DCS uses this protection because mission files can contain Lua code. Removing the protection gives mission code access to local system resources. Community DCS documentation and examples show that <code>io</code>, <code>lfs</code> and <code>require</code> must be available when a mission script uses external Lua modules or file/network access.</p>
+<p>For your dedicated test server, use a dedicated DCS installation that runs only trusted missions.</p>
+<p>Make a backup first.</p>
+<p>Example location:</p>
+<pre><code class="language-text">DCS World\Scripts\MissionScripting.lua
+</code></pre>
+<p>Find the sanitization block.</p>
+<p>It can look similar to:</p>
+<pre><code class="language-lua">do
+    sanitizeModule('os')
+    sanitizeModule('io')
+    sanitizeModule('lfs')
+    _G['require'] = nil
+    _G['loadlib'] = nil
+    _G['package'] = nil
+end
+</code></pre>
+<p>For the test server, change it to:</p>
+<pre><code class="language-lua">do
+    -- DCS telemetry test server.
+    -- Run trusted missions only.
+
+    -- sanitizeModule('os')
+    -- sanitizeModule('io')
+    -- sanitizeModule('lfs')
+
+    -- _G['require'] = nil
+    -- _G['loadlib'] = nil
+    -- _G['package'] = nil
+end
+</code></pre>
+<p>Do not replace the complete <code>MissionScripting.lua</code> file.</p>
+<p>DCS versions can have different versions of this file.</p>
+<p>The required result is that <code>require</code>, <code>package</code> and LuaSocket are available to the mission script.</p>
+<p>LuaSocket is commonly used with DCS for UDP communication. DCS includes LuaSocket components, and DCS community examples use <code>socket.udp()</code> for telemetry.</p>
+<hr />
+<h1>6. Create the DCS telemetry module</h1>
+<p>Create:</p>
+<pre><code class="language-text">DCS World\
+└── Telemetry\
+    └── Telemetry.lua
+</code></pre>
+<p>Use this code.</p>
+<h2>COPY PASTE CODE — Telemetry.lua</h2>
+<pre><code class="language-lua">-- ============================================================
+-- DCS TELEMETRY
+-- DCS Mission Scripting Environment
+-- ============================================================
+
+local Telemetry = {}
+
+Telemetry.CONFIG = {
+    HOST = &quot;192.168.10.20&quot;,
+    PORT = 30100,
+
+    -- Position update rate.
+    -- 0.5 = two updates per second.
+    SAMPLE_INTERVAL = 0.5,
+
+    -- Keep UDP packets below normal LAN MTU limits.
+    MAX_PACKET_BYTES = 1200,
+
+    SERVER_NAME = &quot;DCS-SERVER-01&quot;,
+
+    DEBUG = true
+}
+
+Telemetry.sequence = 0
+Telemetry.socket = nil
+Telemetry.mission_key = nil
+Telemetry.mission_name = &quot;unknown&quot;
+Telemetry.started = false
+
+
+-- ============================================================
+-- JSON ENCODER
+-- Minimal JSON encoder.
+-- It is enough for the telemetry data used here.
+-- ============================================================
+
+local function json_escape(s)
+    s = tostring(s)
+
+    s = string.gsub(s, &quot;\\&quot;, &quot;\\\\&quot;)
+    s = string.gsub(s, &quot;\&quot;&quot;, &quot;\\\&quot;&quot;)
+    s = string.gsub(s, &quot;\b&quot;, &quot;\\b&quot;)
+    s = string.gsub(s, &quot;\f&quot;, &quot;\\f&quot;)
+    s = string.gsub(s, &quot;\n&quot;, &quot;\\n&quot;)
+    s = string.gsub(s, &quot;\r&quot;, &quot;\\r&quot;)
+    s = string.gsub(s, &quot;\t&quot;, &quot;\\t&quot;)
+
+    return &quot;\&quot;&quot; .. s .. &quot;\&quot;&quot;
+end
+
+
+local function is_array(t)
+    local count = 0
+    local max_index = 0
+
+    for k, _ in pairs(t) do
+        if type(k) ~= &quot;number&quot; then
+            return false
+        end
+
+        count = count + 1
+
+        if k &gt; max_index then
+            max_index = k
+        end
+    end
+
+    return count == max_index
+end
+
+
+local function json_encode(value)
+    local value_type = type(value)
+
+    if value_type == &quot;nil&quot; then
+        return &quot;null&quot;
+
+    elseif value_type == &quot;boolean&quot; then
+        return value and &quot;true&quot; or &quot;false&quot;
+
+    elseif value_type == &quot;number&quot; then
+        if value ~= value then
+            return &quot;null&quot;
+        end
+
+        if value == math.huge or value == -math.huge then
+            return &quot;null&quot;
+        end
+
+        return string.format(&quot;%.10g&quot;, value)
+
+    elseif value_type == &quot;string&quot; then
+        return json_escape(value)
+
+    elseif value_type == &quot;table&quot; then
+
+        local output = {}
+
+        if is_array(value) then
+
+            for i = 1, #value do
+                output[#output + 1] = json_encode(value[i])
+            end
+
+            return &quot;[&quot; .. table.concat(output, &quot;,&quot;) .. &quot;]&quot;
+
+        else
+
+            for k, v in pairs(value) do
+                if v ~= nil then
+                    output[#output + 1] =
+                        json_escape(k) .. &quot;:&quot; .. json_encode(v)
+                end
+            end
+
+            return &quot;{&quot; .. table.concat(output, &quot;,&quot;) .. &quot;}&quot;
+        end
+    end
+
+    return &quot;null&quot;
+end
+
+
+-- ============================================================
+-- SAFE FUNCTION CALL
+-- ============================================================
+
+local function safe_call(fn, default, ...)
+    if not fn then
+        return default
+    end
+
+    local ok, result = pcall(fn, ...)
+
+    if ok then
+        return result
+    end
+
+    return default
+end
+
+
+-- ============================================================
+-- LUA SOCKET
+-- ============================================================
+
+local function init_socket()
+
+    local ok, socket_or_error = pcall(require, &quot;socket&quot;)
+
+    if not ok then
+        env.error(
+            &quot;[DCS TELEMETRY] LuaSocket load failed: &quot;
+            .. tostring(socket_or_error)
+        )
+
+        return false
+    end
+
+    Telemetry.socket = socket_or_error.udp()
+
+    Telemetry.socket:settimeout(0)
+
+    env.info(&quot;[DCS TELEMETRY] UDP socket ready&quot;)
+
+    return true
+end
+
+
+-- ============================================================
+-- SEND UDP
+-- ============================================================
+
+local function send_packet(message)
+
+    if not Telemetry.socket then
+        return false
+    end
+
+    if #message &gt; Telemetry.CONFIG.MAX_PACKET_BYTES then
+        env.warning(
+            &quot;[DCS TELEMETRY] Packet too large: &quot;
+            .. tostring(#message)
+            .. &quot; bytes&quot;
+        )
+
+        return false
+    end
+
+    local ok, result = pcall(
+        Telemetry.socket.sendto,
+        Telemetry.socket,
+        message,
+        Telemetry.CONFIG.HOST,
+        Telemetry.CONFIG.PORT
+    )
+
+    if not ok then
+        env.warning(
+            &quot;[DCS TELEMETRY] UDP send error: &quot;
+            .. tostring(result)
+        )
+
+        return false
+    end
+
+    return true
+end
+
+
+-- ============================================================
+-- COMMON MESSAGE DATA
+-- ============================================================
+
+local function common_message(message_type)
+
+    Telemetry.sequence = Telemetry.sequence + 1
+
+    return {
+        protocol = &quot;dcs-telemetry&quot;,
+        protocol_version = 1,
+
+        message_type = message_type,
+
+        server_name = Telemetry.CONFIG.SERVER_NAME,
+
+        mission_key = Telemetry.mission_key,
+        mission_name = Telemetry.mission_name,
+
+        sequence = Telemetry.sequence,
+
+        sim_time = timer.getTime()
+    }
+end
+
+
+-- ============================================================
+-- MISSION NAME
+-- ============================================================
+
+local function get_mission_name()
+
+    local name = nil
+
+    if DCS and DCS.getMissionName then
+        local ok, value = pcall(DCS.getMissionName)
+
+        if ok then
+            name = value
+        end
+    end
+
+    if not name and env and env.mission then
+        name =
+            env.mission.missionName
+            or env.mission.name
+    end
+
+    if not name then
+        name = &quot;unknown&quot;
+    end
+
+    return tostring(name)
+end
+
+
+-- ============================================================
+-- MISSION KEY
+-- ============================================================
+
+local function create_mission_key()
+
+    local unix_time = os.time()
+
+    local mission_time0 = 0
+
+    if timer.getTime0 then
+        mission_time0 = timer.getTime0()
+    end
+
+    return string.format(
+        &quot;%s-%d-%d&quot;,
+        Telemetry.CONFIG.SERVER_NAME,
+        unix_time,
+        math.floor(mission_time0 * 1000)
+    )
+end
+
+
+-- ============================================================
+-- UNIT DATA
+-- ============================================================
+
+local function unit_to_record(unit)
+
+    if not unit then
+        return nil
+    end
+
+    local exists = safe_call(unit.isExist, false, unit)
+
+    if not exists then
+        return nil
+    end
+
+    local point = safe_call(unit.getPoint, nil, unit)
+
+    if not point then
+        return nil
+    end
+
+    local position = safe_call(unit.getPosition, nil, unit)
+
+    if not position then
+        return nil
+    end
+
+    local velocity =
+        safe_call(unit.getVelocity, nil, unit)
+        or { x = 0, y = 0, z = 0 }
+
+    local heading = 0
+
+    if position.x then
+        heading =
+            math.atan2(
+                position.x.z,
+                position.x.x
+            )
+
+        if heading &lt; 0 then
+            heading = heading + (2 * math.pi)
+        end
+    end
+
+    local latitude
+    local longitude
+    local altitude
+
+    local ok_ll, lat, lon, alt =
+        pcall(coord.LOtoLL, point)
+
+    if ok_ll then
+        latitude = lat
+        longitude = lon
+        altitude = alt
+    end
+
+    local desc =
+        safe_call(unit.getDesc, nil, unit)
+
+    local display_name = nil
+
+    if desc then
+        display_name = desc.displayName
+    end
+
+    local unit_id =
+        safe_call(unit.getID, nil, unit)
+
+    local object_id = nil
+
+    if unit.id_ then
+        object_id = unit.id_
+    elseif unit.getObjectID then
+        object_id =
+            safe_call(unit.getObjectID, nil, unit)
+    end
+
+    local player_name =
+        safe_call(unit.getPlayerName, nil, unit)
+
+    local coalition_id =
+        safe_call(unit.getCoalition, nil, unit)
+
+    local country_id =
+        safe_call(unit.getCountry, nil, unit)
+
+    local group_name = nil
+
+    local group =
+        safe_call(unit.getGroup, nil, unit)
+
+    if group then
+        group_name =
+            safe_call(group.getName, nil, group)
+    end
+
+    local callsign =
+        safe_call(unit.getCallsign, nil, unit)
+
+    local fuel =
+        safe_call(unit.getFuel, nil, unit)
+
+    local life =
+        safe_call(unit.getLife, nil, unit)
+
+    local life0 =
+        safe_call(unit.getLife0, nil, unit)
+
+    local life_percent = nil
+
+    if life and life0 and life0 &gt; 0 then
+        life_percent = life / life0
+    end
+
+    return {
+        dcs_unit_id = unit_id,
+        dcs_object_id = object_id,
+
+        unit_name =
+            safe_call(unit.getName, nil, unit),
+
+        type_name =
+            safe_call(unit.getTypeName, nil, unit),
+
+        display_name = display_name,
+
+        group_name = group_name,
+        callsign = callsign,
+
+        coalition_id = coalition_id,
+        country_id = country_id,
+
+        player_name = player_name,
+
+        x = point.x,
+        y = point.y,
+        z = point.z,
+
+        latitude = latitude,
+        longitude = longitude,
+        altitude = altitude,
+
+        heading_rad = heading,
+        heading_deg = math.deg(heading),
+
+        vx = velocity.x or 0,
+        vy = velocity.y or 0,
+        vz = velocity.z or 0,
+
+        speed_mps =
+            math.sqrt(
+                (velocity.x or 0) * (velocity.x or 0)
+                +
+                (velocity.y or 0) * (velocity.y or 0)
+                +
+                (velocity.z or 0) * (velocity.z or 0)
+            ),
+
+        in_air =
+            safe_call(unit.inAir, false, unit),
+
+        fuel = fuel,
+        life = life,
+        life0 = life0,
+        life_percent = life_percent,
+
+        sim_time = timer.getTime()
+    }
+end
+
+
+-- ============================================================
+-- AIRCRAFT DISCOVERY
+-- ============================================================
+
+local function get_aircraft_units()
+
+    local result = {}
+
+    local sides = {
+        coalition.RED,
+        coalition.BLUE
+    }
+
+    for _, side in ipairs(sides) do
+
+        local groups =
+            coalition.getGroups(
+                side,
+                Group.Category.AIRPLANE
+            )
+
+        for _, group in pairs(groups) do
+
+            if group and group:isExist() then
+
+                local units =
+                    group:getUnits()
+
+                for _, unit in pairs(units) do
+
+                    local record =
+                        unit_to_record(unit)
+
+                    if record then
+                        result[#result + 1] = record
+                    end
+
+                end
+            end
+        end
+    end
+
+    return result
+end
+
+
+-- ============================================================
+-- SEND UNIT SNAPSHOT
+-- ============================================================
+
+local function send_unit_snapshot()
+
+    local units = get_aircraft_units()
+
+    if #units == 0 then
+        return
+    end
+
+    local chunk = {}
+    local chunk_number = 1
+
+    for index = 1, #units do
+
+        chunk[#chunk + 1] = units[index]
+
+        local test_message =
+            common_message(&quot;unit_snapshot&quot;)
+
+        test_message.snapshot_sequence =
+            Telemetry.sequence
+
+        test_message.chunk = chunk_number
+        test_message.units = chunk
+
+        local encoded =
+            json_encode(test_message)
+
+        if #encoded &gt; Telemetry.CONFIG.MAX_PACKET_BYTES then
+
+            table.remove(chunk)
+
+            local final_message =
+                common_message(&quot;unit_snapshot&quot;)
+
+            final_message.snapshot_sequence =
+                Telemetry.sequence
+
+            final_message.chunk = chunk_number
+            final_message.units = chunk
+
+            send_packet(
+                json_encode(final_message)
+            )
+
+            chunk_number = chunk_number + 1
+            chunk = {
+                units[index]
+            }
+        end
+    end
+
+    if #chunk &gt; 0 then
+
+        local final_message =
+            common_message(&quot;unit_snapshot&quot;)
+
+        final_message.snapshot_sequence =
+            Telemetry.sequence
+
+        final_message.chunk = chunk_number
+        final_message.units = chunk
+
+        send_packet(
+            json_encode(final_message)
+        )
+    end
+end
+
+
+-- ============================================================
+-- WEAPON DATA
+-- ============================================================
+
+local function weapon_to_record(weapon)
+
+    if not weapon then
+        return nil
+    end
+
+    local exists =
+        safe_call(weapon.isExist, true, weapon)
+
+    if not exists then
+        return nil
+    end
+
+    local desc =
+        safe_call(weapon.getDesc, nil, weapon)
+
+    local display_name = nil
+
+    if desc then
+        display_name = desc.displayName
+    end
+
+    local weapon_object_id = nil
+
+    -- DCS objects contain the runtime object ID as id_.
+    if weapon.id_ then
+        weapon_object_id = weapon.id_
+    end
+
+    local point =
+        safe_call(weapon.getPoint, nil, weapon)
+
+    local latitude = nil
+    local longitude = nil
+    local altitude = nil
+
+    if point then
+
+        local ok_ll, lat, lon, alt =
+            pcall(coord.LOtoLL, point)
+
+        if ok_ll then
+            latitude = lat
+            longitude = lon
+            altitude = alt
+        end
+    end
+
+    return {
+        dcs_weapon_object_id =
+            weapon_object_id,
+
+        type_name =
+            safe_call(
+                weapon.getTypeName,
+                nil,
+                weapon
+            ),
+
+        display_name = display_name,
+
+        latitude = latitude,
+        longitude = longitude,
+        altitude = altitude,
+
+        x = point and point.x or nil,
+        y = point and point.y or nil,
+        z = point and point.z or nil
+    }
+end
+
+
+-- ============================================================
+-- UNIT REFERENCE
+-- ============================================================
+
+local function unit_reference(unit)
+
+    if not unit then
+        return nil
+    end
+
+    local result = {
+        dcs_unit_id =
+            safe_call(unit.getID, nil, unit),
+
+        dcs_object_id =
+            unit.id_,
+
+        unit_name =
+            safe_call(unit.getName, nil, unit),
+
+        type_name =
+            safe_call(unit.getTypeName, nil, unit),
+
+        player_name =
+            safe_call(unit.getPlayerName, nil, unit)
+    }
+
+    return result
+end
+
+
+-- ============================================================
+-- TARGET REFERENCE
+-- ============================================================
+
+local function target_reference(target)
+
+    if not target then
+        return nil
+    end
+
+    local result = {
+        object_id = target.id_,
+
+        name =
+            safe_call(
+                target.getName,
+                nil,
+                target
+            ),
+
+        type_name =
+            safe_call(
+                target.getTypeName,
+                nil,
+                target
+            )
+    }
+
+    -- Object.Category.UNIT = 1.
+    local category =
+        safe_call(
+            target.getCategory,
+            nil,
+            target
+        )
+
+    if category == Object.Category.UNIT then
+
+        result.dcs_unit_id =
+            safe_call(
+                target.getID,
+                nil,
+                target
+            )
+    end
+
+    local point =
+        safe_call(
+            target.getPoint,
+            nil,
+            target
+        )
+
+    if point then
+
+        result.x = point.x
+        result.y = point.y
+        result.z = point.z
+
+        local ok_ll, lat, lon, alt =
+            pcall(coord.LOtoLL, point)
+
+        if ok_ll then
+            result.latitude = lat
+            result.longitude = lon
+            result.altitude = alt
+        end
+    end
+
+    return result
+end
+
+
+-- ============================================================
+-- EVENT NAME
+-- ============================================================
+
+local function event_name(event_id)
+
+    local map = {
+        [world.event.S_EVENT_SHOT] = &quot;SHOT&quot;,
+        [world.event.S_EVENT_HIT] = &quot;HIT&quot;,
+        [world.event.S_EVENT_TAKEOFF] = &quot;TAKEOFF&quot;,
+        [world.event.S_EVENT_LAND] = &quot;LAND&quot;,
+        [world.event.S_EVENT_CRASH] = &quot;CRASH&quot;,
+        [world.event.S_EVENT_EJECTION] = &quot;EJECTION&quot;,
+        [world.event.S_EVENT_DEAD] = &quot;DEAD&quot;,
+        [world.event.S_EVENT_PILOT_DEAD] = &quot;PILOT_DEAD&quot;,
+        [world.event.S_EVENT_MISSION_START] = &quot;MISSION_START&quot;,
+        [world.event.S_EVENT_MISSION_END] = &quot;MISSION_END&quot;,
+        [world.event.S_EVENT_BIRTH] = &quot;BIRTH&quot;,
+        [world.event.S_EVENT_ENGINE_STARTUP] = &quot;ENGINE_STARTUP&quot;,
+        [world.event.S_EVENT_ENGINE_SHUTDOWN] = &quot;ENGINE_SHUTDOWN&quot;,
+        [world.event.S_EVENT_SHOOTING_START] = &quot;SHOOTING_START&quot;,
+        [world.event.S_EVENT_SHOOTING_END] = &quot;SHOOTING_END&quot;,
+        [world.event.S_EVENT_KILL] = &quot;KILL&quot;,
+        [world.event.S_EVENT_UNIT_LOST] = &quot;UNIT_LOST&quot;,
+        [world.event.S_EVENT_WEAPON_DROP] = &quot;WEAPON_DROP&quot;
+    }
+
+    return map[event_id]
+end
+
+
+-- ============================================================
+-- EVENT HANDLER
+-- ============================================================
+
+local EventHandler = {}
+
+function EventHandler:onEvent(event)
+
+    if not event then
+        return
+    end
+
+    local name =
+        event_name(event.id)
+
+    if not name then
+        return
+    end
+
+    local message =
+        common_message(&quot;event&quot;)
+
+    message.event_type = name
+    message.event_id = event.id
+    message.event_time = event.time or timer.getTime()
+
+    if event.initiator then
+        message.initiator =
+            unit_reference(event.initiator)
+    end
+
+    if event.weapon then
+
+        message.weapon =
+            weapon_to_record(event.weapon)
+
+        local launcher =
+            safe_call(
+                event.weapon.getLauncher,
+                nil,
+                event.weapon
+            )
+
+        if launcher then
+            message.weapon_launcher =
+                unit_reference(launcher)
+        end
+    end
+
+    if event.target then
+        message.target =
+            target_reference(event.target)
+    end
+
+    if event.weapon_name then
+        message.weapon_name =
+            event.weapon_name
+    end
+
+    send_packet(
+        json_encode(message)
+    )
+end
+
+
+-- ============================================================
+-- MISSION START
+-- ============================================================
+
+local function mission_start()
+
+    Telemetry.mission_name =
+        get_mission_name()
+
+    Telemetry.mission_key =
+        create_mission_key()
+
+    local message =
+        common_message(&quot;mission_start&quot;)
+
+    message.mission_name =
+        Telemetry.mission_name
+
+    message.mission_key =
+        Telemetry.mission_key
+
+    message.mission_time0 =
+        timer.getTime0()
+
+    message.mission_abs_time =
+        timer.getAbsTime()
+
+    message.utc_unix =
+        os.time()
+
+    send_packet(
+        json_encode(message)
+    )
+
+    env.info(
+        &quot;[DCS TELEMETRY] Mission started: &quot;
+        .. Telemetry.mission_name
+    )
+end
+
+
+-- ============================================================
+-- MISSION END
+-- ============================================================
+
+local function mission_end()
+
+    local message =
+        common_message(&quot;mission_end&quot;)
+
+    message.mission_name =
+        Telemetry.mission_name
+
+    message.mission_key =
+        Telemetry.mission_key
+
+    send_packet(
+        json_encode(message)
+    )
+end
+
+
+-- ============================================================
+-- START
+-- ============================================================
+
+function Telemetry.start()
+
+    if Telemetry.started then
+        return
+    end
+
+    Telemetry.started = true
+
+    if not init_socket() then
+        Telemetry.started = false
+        return
+    end
+
+    mission_start()
+
+    world.addEventHandler(EventHandler)
+
+    timer.scheduleFunction(
+        function(_, time)
+
+            send_unit_snapshot()
+
+            return time + Telemetry.CONFIG.SAMPLE_INTERVAL
+        end,
+        {},
+        timer.getTime() + 1
+    )
+
+    env.info(
+        &quot;[DCS TELEMETRY] Started&quot;
+    )
+end
+
+
+Telemetry.start()
+
+return Telemetry
+</code></pre>
+<hr />
+<h1>7. Important change to the Lua packet code</h1>
+<p>The packet limit is deliberate.</p>
+<p>Do not send very large UDP packets.</p>
+<p>UDP does not guarantee delivery or prevent duplicate packets. Large UDP datagrams can also be fragmented. RFC 8085 recommends avoiding IP fragmentation.</p>
+<p>The code therefore uses:</p>
+<pre><code class="language-lua">MAX_PACKET_BYTES = 1200
+</code></pre>
+<p>This is conservative.</p>
+<p>The system can lose a UDP packet.</p>
+<p>The next unit snapshot will provide another copy of the current aircraft state.</p>
+<p>For combat events, the sequence number lets you detect missing events.</p>
+<hr />
+<h1>8. Load the DCS script</h1>
+<p>You can load the script with a mission trigger.</p>
+<p>In the Mission Editor:</p>
+<pre><code class="language-text">TRIGGERS
+
+ONCE
+MISSION START
+
+ACTION:
+DO SCRIPT FILE
+
+DCS World\Telemetry\Telemetry.lua
+</code></pre>
+<p>The DCS scripting engine supports <code>DO SCRIPT FILE</code> for mission Lua scripts.</p>
+<p>If you prefer to put the code inside the <code>.miz</code>, use:</p>
+<pre><code class="language-text">Telemetry.lua
+</code></pre>
+<p>inside the mission.</p>
+<p>Then:</p>
+<pre><code class="language-text">DO SCRIPT FILE
+</code></pre>
+<p>and select:</p>
+<pre><code class="language-text">Telemetry.lua
+</code></pre>
+<hr />
+<h1>9. Test DCS LuaSocket before using the full collector</h1>
+<p>On the DCS server, check the DCS log.</p>
+<p>You should see:</p>
+<pre><code class="language-text">[DCS TELEMETRY] UDP socket ready
+[DCS TELEMETRY] Mission started: ...
+[DCS TELEMETRY] Started
+</code></pre>
+<p>If you see:</p>
+<pre><code class="language-text">LuaSocket load failed
+</code></pre>
+<p>the MissionScripting sanitization is still blocking the module.</p>
+<p>Check:</p>
+<pre><code class="language-text">Scripts\MissionScripting.lua
+</code></pre>
+<p>and check that:</p>
+<pre><code class="language-lua">require
+package
+</code></pre>
+<p>are still available.</p>
+<hr />
+<h1>PART 2 — RECEIVE AND SAVE THE DATA</h1>
+<h1>10. Create the collector</h1>
+<p>Use Node.js.</p>
+<p>Directory:</p>
+<pre><code class="language-text">dcs-telemetry\
+    collector\
+        package.json
+        index.js
+        .env
+</code></pre>
+<p>Install Node.js 20 or newer.</p>
+<p>Then:</p>
+<pre><code class="language-bash">mkdir dcs-telemetry
+cd dcs-telemetry
+
+mkdir collector
+cd collector
+
+npm init -y
+npm install mysql2 dotenv
+</code></pre>
+<hr />
+<h1>11. Collector configuration</h1>
+<p>Create:</p>
+<pre><code class="language-text">collector/.env
+</code></pre>
+<h2>COPY PASTE CODE — .env</h2>
+<pre><code class="language-ini">UDP_HOST=0.0.0.0
+UDP_PORT=30100
+
+MYSQL_HOST=192.168.10.20
+MYSQL_PORT=3306
+MYSQL_DATABASE=dcs_aar
+MYSQL_USER=dcs_collector
+MYSQL_PASSWORD=CHANGE_THIS_PASSWORD
+
+MYSQL_CONNECTION_LIMIT=10
+</code></pre>
+<p>If MariaDB is on the same computer:</p>
+<pre><code class="language-ini">MYSQL_HOST=127.0.0.1
+</code></pre>
+<p>If MariaDB is on another computer:</p>
+<pre><code class="language-ini">MYSQL_HOST=192.168.10.20
+</code></pre>
+<hr />
+<h1>12. Database schema</h1>
+<p>Create:</p>
+<pre><code class="language-text">db\001_schema.sql
+</code></pre>
+<h2>COPY PASTE CODE — 001_schema.sql</h2>
+<pre><code class="language-sql">CREATE DATABASE IF NOT EXISTS dcs_aar
+    CHARACTER SET utf8mb4
+    COLLATE utf8mb4_unicode_ci;
+
+USE dcs_aar;
+
+
+CREATE TABLE IF NOT EXISTS missions (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    mission_key VARCHAR(160) NOT NULL,
+    dcs_mission_name VARCHAR(255) NOT NULL,
+
+    started_at_utc DATETIME(6) NOT NULL,
+    ended_at_utc DATETIME(6) NULL,
+
+    started_sim_time DOUBLE NULL,
+    ended_sim_time DOUBLE NULL,
+
+    created_at_utc DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+
+    PRIMARY KEY (id),
+
+    UNIQUE KEY uq_missions_mission_key (
+        mission_key
+    ),
+
+    KEY idx_missions_started (
+        started_at_utc
+    )
+) ENGINE=InnoDB;
+
+
+CREATE TABLE IF NOT EXISTS players (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    mission_id BIGINT UNSIGNED NOT NULL,
+
+    name VARCHAR(255) NOT NULL,
+
+    first_seen_utc DATETIME(6) NOT NULL,
+    last_seen_utc DATETIME(6) NOT NULL,
+
+    PRIMARY KEY (id),
+
+    UNIQUE KEY uq_player_mission_name (
+        mission_id,
+        name
+    ),
+
+    CONSTRAINT fk_players_mission
+        FOREIGN KEY (mission_id)
+        REFERENCES missions(id)
+        ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+
+CREATE TABLE IF NOT EXISTS units (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    mission_id BIGINT UNSIGNED NOT NULL,
+
+    dcs_unit_id BIGINT NULL,
+    dcs_object_id BIGINT NULL,
+
+    unit_name VARCHAR(255) NULL,
+    type_name VARCHAR(255) NULL,
+    display_name VARCHAR(255) NULL,
+
+    group_name VARCHAR(255) NULL,
+    callsign VARCHAR(255) NULL,
+
+    coalition_id INT NULL,
+    country_id INT NULL,
+
+    player_name VARCHAR(255) NULL,
+
+    first_seen_utc DATETIME(6) NOT NULL,
+    last_seen_utc DATETIME(6) NOT NULL,
+
+    PRIMARY KEY (id),
+
+    UNIQUE KEY uq_unit_mission_dcs_id (
+        mission_id,
+        dcs_unit_id
+    ),
+
+    KEY idx_units_dcs_object (
+        mission_id,
+        dcs_object_id
+    ),
+
+    KEY idx_units_player (
+        mission_id,
+        player_name
+    ),
+
+    CONSTRAINT fk_units_mission
+        FOREIGN KEY (mission_id)
+        REFERENCES missions(id)
+        ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+
+CREATE TABLE IF NOT EXISTS weapons (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    mission_id BIGINT UNSIGNED NOT NULL,
+
+    dcs_weapon_object_id VARCHAR(64) NULL,
+
+    type_name VARCHAR(255) NULL,
+    display_name VARCHAR(255) NULL,
+
+    first_seen_utc DATETIME(6) NOT NULL,
+    last_seen_utc DATETIME(6) NOT NULL,
+
+    PRIMARY KEY (id),
+
+    UNIQUE KEY uq_weapon_mission_object (
+        mission_id,
+        dcs_weapon_object_id
+    ),
+
+    KEY idx_weapon_type (
+        mission_id,
+        type_name
+    ),
+
+    CONSTRAINT fk_weapons_mission
+        FOREIGN KEY (mission_id)
+        REFERENCES missions(id)
+        ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+
+CREATE TABLE IF NOT EXISTS unit_state (
+    unit_id BIGINT UNSIGNED NOT NULL,
+
+    mission_id BIGINT UNSIGNED NOT NULL,
+
+    latitude DOUBLE NULL,
+    longitude DOUBLE NULL,
+    altitude DOUBLE NULL,
+
+    x DOUBLE NULL,
+    y DOUBLE NULL,
+    z DOUBLE NULL,
+
+    heading_rad DOUBLE NULL,
+    heading_deg DOUBLE NULL,
+
+    vx DOUBLE NULL,
+    vy DOUBLE NULL,
+    vz DOUBLE NULL,
+
+    speed_mps DOUBLE NULL,
+
+    in_air BOOLEAN NULL,
+
+    fuel DOUBLE NULL,
+
+    life DOUBLE NULL,
+    life0 DOUBLE NULL,
+    life_percent DOUBLE NULL,
+
+    sim_time DOUBLE NOT NULL,
+
+    updated_at_utc DATETIME(6) NOT NULL,
+
+    PRIMARY KEY (unit_id),
+
+    KEY idx_state_mission (
+        mission_id
+    ),
+
+    KEY idx_state_updated (
+        updated_at_utc
+    ),
+
+    CONSTRAINT fk_unit_state_unit
+        FOREIGN KEY (unit_id)
+        REFERENCES units(id)
+        ON DELETE CASCADE,
+
+    CONSTRAINT fk_unit_state_mission
+        FOREIGN KEY (mission_id)
+        REFERENCES missions(id)
+        ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+
+CREATE TABLE IF NOT EXISTS unit_state_history (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    unit_id BIGINT UNSIGNED NOT NULL,
+    mission_id BIGINT UNSIGNED NOT NULL,
+
+    latitude DOUBLE NULL,
+    longitude DOUBLE NULL,
+    altitude DOUBLE NULL,
+
+    x DOUBLE NULL,
+    y DOUBLE NULL,
+    z DOUBLE NULL,
+
+    heading_rad DOUBLE NULL,
+    heading_deg DOUBLE NULL,
+
+    vx DOUBLE NULL,
+    vy DOUBLE NULL,
+    vz DOUBLE NULL,
+
+    speed_mps DOUBLE NULL,
+
+    in_air BOOLEAN NULL,
+
+    fuel DOUBLE NULL,
+
+    life DOUBLE NULL,
+    life0 DOUBLE NULL,
+    life_percent DOUBLE NULL,
+
+    sim_time DOUBLE NOT NULL,
+
+    recorded_at_utc DATETIME(6) NOT NULL,
+
+    PRIMARY KEY (id),
+
+    KEY idx_history_unit_time (
+        unit_id,
+        recorded_at_utc
+    ),
+
+    KEY idx_history_mission_time (
+        mission_id,
+        recorded_at_utc
+    ),
+
+    KEY idx_history_sim_time (
+        mission_id,
+        sim_time
+    ),
+
+    CONSTRAINT fk_history_unit
+        FOREIGN KEY (unit_id)
+        REFERENCES units(id)
+        ON DELETE CASCADE,
+
+    CONSTRAINT fk_history_mission
+        FOREIGN KEY (mission_id)
+        REFERENCES missions(id)
+        ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+
+CREATE TABLE IF NOT EXISTS weapon_events (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    mission_id BIGINT UNSIGNED NOT NULL,
+
+    source_sequence BIGINT UNSIGNED NULL,
+
+    event_type VARCHAR(64) NOT NULL,
+
+    event_time_utc DATETIME(6) NOT NULL,
+    sim_time DOUBLE NOT NULL,
+
+    weapon_id BIGINT UNSIGNED NULL,
+
+    shooter_unit_id BIGINT UNSIGNED NULL,
+    target_unit_id BIGINT UNSIGNED NULL,
+
+    target_object_id VARCHAR(64) NULL,
+    target_name VARCHAR(255) NULL,
+    target_type_name VARCHAR(255) NULL,
+
+    weapon_name VARCHAR(255) NULL,
+
+    latitude DOUBLE NULL,
+    longitude DOUBLE NULL,
+    altitude DOUBLE NULL,
+
+    raw_json JSON NULL,
+
+    PRIMARY KEY (id),
+
+    UNIQUE KEY uq_event_sequence (
+        mission_id,
+        source_sequence
+    ),
+
+    KEY idx_weapon_events_time (
+        mission_id,
+        event_time_utc
+    ),
+
+    KEY idx_weapon_events_type (
+        mission_id,
+        event_type
+    ),
+
+    KEY idx_weapon_events_shooter (
+        shooter_unit_id
+    ),
+
+    KEY idx_weapon_events_target (
+        target_unit_id
+    ),
+
+    KEY idx_weapon_events_weapon (
+        weapon_id
+    ),
+
+    CONSTRAINT fk_weapon_events_mission
+        FOREIGN KEY (mission_id)
+        REFERENCES missions(id)
+        ON DELETE CASCADE,
+
+    CONSTRAINT fk_weapon_events_weapon
+        FOREIGN KEY (weapon_id)
+        REFERENCES weapons(id)
+        ON DELETE SET NULL,
+
+    CONSTRAINT fk_weapon_events_shooter
+        FOREIGN KEY (shooter_unit_id)
+        REFERENCES units(id)
+        ON DELETE SET NULL,
+
+    CONSTRAINT fk_weapon_events_target
+        FOREIGN KEY (target_unit_id)
+        REFERENCES units(id)
+        ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+
+CREATE TABLE IF NOT EXISTS telemetry_packets (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+
+    mission_id BIGINT UNSIGNED NULL,
+
+    source_sequence BIGINT UNSIGNED NULL,
+    message_type VARCHAR(64) NULL,
+
+    received_at_utc DATETIME(6) NOT NULL,
+
+    packet_bytes INT NOT NULL,
+
+    raw_json JSON NOT NULL,
+
+    PRIMARY KEY (id),
+
+    KEY idx_packets_mission_time (
+        mission_id,
+        received_at_utc
+    ),
+
+    KEY idx_packets_sequence (
+        mission_id,
+        source_sequence
+    )
+) ENGINE=InnoDB;
+</code></pre>
+<p>Use <code>DATETIME(6)</code> instead of MySQL <code>TIMESTAMP</code> for long-term AAR storage. MySQL <code>DATETIME</code> supports fractional seconds and has a much wider date range. MySQL <code>TIMESTAMP</code> has a 2038 limit in the documented range.</p>
+<p>All application timestamps in this design are UTC.</p>
+<hr />
+<h1>13. Create the database</h1>
+<p>For a local MariaDB installation:</p>
+<pre><code class="language-bash">mysql -u root -p &lt; db/001_schema.sql
+</code></pre>
+<p>Or:</p>
+<pre><code class="language-bash">mariadb -u root -p &lt; db/001_schema.sql
+</code></pre>
+<p>Create the collector user:</p>
+<pre><code class="language-sql">CREATE USER 'dcs_collector'@'%' IDENTIFIED BY 'CHANGE_THIS_PASSWORD';
+
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON dcs_aar.*
+TO 'dcs_collector'@'%';
+
+FLUSH PRIVILEGES;
+</code></pre>
+<p>For a production LAN, restrict <code>%</code> to the collector machine IP.</p>
+<p>Example:</p>
+<pre><code class="language-sql">CREATE USER 'dcs_collector'@'192.168.10.20'
+IDENTIFIED BY 'CHANGE_THIS_PASSWORD';
+
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON dcs_aar.*
+TO 'dcs_collector'@'192.168.10.20';
+
+FLUSH PRIVILEGES;
+</code></pre>
+<hr />
+<h1>14. Node.js collector</h1>
+<p>Create:</p>
+<pre><code class="language-text">collector/index.js
+</code></pre>
+<h2>COPY PASTE CODE — index.js</h2>
+<pre><code class="language-javascript">'use strict';
+
+require('dotenv').config();
+
+const dgram = require('node:dgram');
+const mysql = require('mysql2/promise');
+
+
+const UDP_HOST =
+    process.env.UDP_HOST || '0.0.0.0';
+
+const UDP_PORT =
+    Number(process.env.UDP_PORT || 30100);
+
+
+const pool = mysql.createPool({
+    host: process.env.MYSQL_HOST || '127.0.0.1',
+    port: Number(process.env.MYSQL_PORT || 3306),
+
+    user: process.env.MYSQL_USER,
+    password: process.env.MYSQL_PASSWORD,
+
+    database: process.env.MYSQL_DATABASE || 'dcs_aar',
+
+    waitForConnections: true,
+
+    connectionLimit:
+        Number(process.env.MYSQL_CONNECTION_LIMIT || 10),
+
+    queueLimit: 0,
+
+    timezone: 'Z',
+
+    charset: 'utf8mb4'
+});
+
+
+const udp = dgram.createSocket('udp4');
+
+
+let activeMission = null;
+
+let packetCount = 0;
+let packetBytes = 0;
+let invalidPacketCount = 0;
+let duplicatePacketCount = 0;
+
+let lastSequence = null;
+let lostSequenceCount = 0;
+
+
+const unitCache = new Map();
+const weaponCache = new Map();
+
+
+function utcDate() {
+    return new Date();
+}
+
+
+function missionCacheKey(missionKey) {
+    return String(missionKey);
+}
+
+
+async function getOrCreateMission(msg, receivedAt) {
+
+    if (!msg.mission_key) {
+        throw new Error('message has no mission_key');
+    }
+
+    const key =
+        missionCacheKey(msg.mission_key);
+
+    if (
+        activeMission &amp;&amp;
+        activeMission.key === key
+    ) {
+        return activeMission.id;
+    }
+
+
+    const [result] = await pool.execute(
+        `
+        INSERT INTO missions (
+            mission_key,
+            dcs_mission_name,
+            started_at_utc,
+            started_sim_time
+        )
+        VALUES (?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+            id = LAST_INSERT_ID(id)
+        `,
+        [
+            key,
+            msg.mission_name || 'unknown',
+            receivedAt,
+            msg.sim_time ?? null
+        ]
+    );
+
+
+    const missionId =
+        result.insertId;
+
+
+    activeMission = {
+        id: missionId,
+        key: key,
+        name: msg.mission_name || 'unknown'
+    };
+
+
+    unitCache.clear();
+    weaponCache.clear();
+
+
+    console.log(
+        `[MISSION] id=${missionId} `
+        + `name=&quot;${activeMission.name}&quot; `
+        + `key=&quot;${key}&quot;`
+    );
+
+
+    return missionId;
+}
+
+
+async function updateMissionEnd(msg, receivedAt) {
+
+    if (!activeMission) {
+        return;
+    }
+
+    await pool.execute(
+        `
+        UPDATE missions
+        SET
+            ended_at_utc = ?,
+            ended_sim_time = ?
+        WHERE id = ?
+        `,
+        [
+            receivedAt,
+            msg.sim_time ?? null,
+            activeMission.id
+        ]
+    );
+
+
+    console.log(
+        `[MISSION END] id=${activeMission.id}`
+    );
+}
+
+
+async function upsertPlayer(
+    connection,
+    missionId,
+    playerName,
+    receivedAt
+) {
+
+    if (!playerName) {
+        return;
+    }
+
+
+    await connection.execute(
+        `
+        INSERT INTO players (
+            mission_id,
+            name,
+            first_seen_utc,
+            last_seen_utc
+        )
+        VALUES (?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+            last_seen_utc = VALUES(last_seen_utc)
+        `,
+        [
+            missionId,
+            playerName,
+            receivedAt,
+            receivedAt
+        ]
+    );
+}
+
+
+async function upsertUnit(
+    connection,
+    missionId,
+    unit,
+    receivedAt
+) {
+
+    if (
+        unit.dcs_unit_id === null ||
+        unit.dcs_unit_id === undefined
+    ) {
+        return null;
+    }
+
+
+    const cacheKey =
+        `${missionId}:${unit.dcs_unit_id}`;
+
+
+    const cached =
+        unitCache.get(cacheKey);
+
+
+    if (cached) {
+
+        await connection.execute(
+            `
+            UPDATE units
+            SET
+                dcs_object_id = ?,
+                unit_name = ?,
+                type_name = ?,
+                display_name = ?,
+                group_name = ?,
+                callsign = ?,
+                coalition_id = ?,
+                country_id = ?,
+                player_name = ?,
+                last_seen_utc = ?
+            WHERE id = ?
+            `,
+            [
+                unit.dcs_object_id ?? null,
+                unit.unit_name ?? null,
+                unit.type_name ?? null,
+                unit.display_name ?? null,
+                unit.group_name ?? null,
+                unit.callsign ?? null,
+                unit.coalition_id ?? null,
+                unit.country_id ?? null,
+                unit.player_name ?? null,
+                receivedAt,
+                cached
+            ]
+        );
+
+
+        return cached;
+    }
+
+
+    const [result] =
+        await connection.execute(
+            `
+            INSERT INTO units (
+                mission_id,
+                dcs_unit_id,
+                dcs_object_id,
+                unit_name,
+                type_name,
+                display_name,
+                group_name,
+                callsign,
+                coalition_id,
+                country_id,
+                player_name,
+                first_seen_utc,
+                last_seen_utc
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                id = LAST_INSERT_ID(id),
+                dcs_object_id = VALUES(dcs_object_id),
+                unit_name = VALUES(unit_name),
+                type_name = VALUES(type_name),
+                display_name = VALUES(display_name),
+                group_name = VALUES(group_name),
+                callsign = VALUES(callsign),
+                coalition_id = VALUES(coalition_id),
+                country_id = VALUES(country_id),
+                player_name = VALUES(player_name),
+                last_seen_utc = VALUES(last_seen_utc)
+            `,
+            [
+                missionId,
+                unit.dcs_unit_id,
+                unit.dcs_object_id ?? null,
+                unit.unit_name ?? null,
+                unit.type_name ?? null,
+                unit.display_name ?? null,
+                unit.group_name ?? null,
+                unit.callsign ?? null,
+                unit.coalition_id ?? null,
+                unit.country_id ?? null,
+                unit.player_name ?? null,
+                receivedAt,
+                receivedAt
+            ]
+        );
+
+
+    const unitId =
+        result.insertId;
+
+
+    unitCache.set(
+        cacheKey,
+        unitId
+    );
+
+
+    await upsertPlayer(
+        connection,
+        missionId,
+        unit.player_name,
+        receivedAt
+    );
+
+
+    return unitId;
+}
+
+
+async function upsertWeapon(
+    connection,
+    missionId,
+    weapon,
+    receivedAt
+) {
+
+    if (!weapon) {
+        return null;
+    }
+
+
+    const objectId =
+        weapon.dcs_weapon_object_id;
+
+
+    if (
+        objectId === null ||
+        objectId === undefined
+    ) {
+        return null;
+    }
+
+
+    const cacheKey =
+        `${missionId}:${objectId}`;
+
+
+    const cached =
+        weaponCache.get(cacheKey);
+
+
+    if (cached) {
+
+        await connection.execute(
+            `
+            UPDATE weapons
+            SET
+                type_name = ?,
+                display_name = ?,
+                last_seen_utc = ?
+            WHERE id = ?
+            `,
+            [
+                weapon.type_name ?? null,
+                weapon.display_name ?? null,
+                receivedAt,
+                cached
+            ]
+        );
+
+
+        return cached;
+    }
+
+
+    const [result] =
+        await connection.execute(
+            `
+            INSERT INTO weapons (
+                mission_id,
+                dcs_weapon_object_id,
+                type_name,
+                display_name,
+                first_seen_utc,
+                last_seen_utc
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                id = LAST_INSERT_ID(id),
+                type_name = VALUES(type_name),
+                display_name = VALUES(display_name),
+                last_seen_utc = VALUES(last_seen_utc)
+            `,
+            [
+                missionId,
+                String(objectId),
+                weapon.type_name ?? null,
+                weapon.display_name ?? null,
+                receivedAt,
+                receivedAt
+            ]
+        );
+
+
+    const weaponId =
+        result.insertId;
+
+
+    weaponCache.set(
+        cacheKey,
+        weaponId
+    );
+
+
+    return weaponId;
+}
+
+
+async function saveUnitSnapshot(
+    missionId,
+    msg,
+    receivedAt
+) {
+
+    if (!Array.isArray(msg.units)) {
+        return;
+    }
+
+
+    const connection =
+        await pool.getConnection();
+
+
+    try {
+
+        await connection.beginTransaction();
+
+
+        for (const unit of msg.units) {
+
+            const unitId =
+                await upsertUnit(
+                    connection,
+                    missionId,
+                    unit,
+                    receivedAt
+                );
+
+
+            if (!unitId) {
+                continue;
+            }
+
+
+            await connection.execute(
+                `
+                INSERT INTO unit_state_history (
+                    unit_id,
+                    mission_id,
+
+                    latitude,
+                    longitude,
+                    altitude,
+
+                    x,
+                    y,
+                    z,
+
+                    heading_rad,
+                    heading_deg,
+
+                    vx,
+                    vy,
+                    vz,
+
+                    speed_mps,
+
+                    in_air,
+
+                    fuel,
+
+                    life,
+                    life0,
+                    life_percent,
+
+                    sim_time,
+                    recorded_at_utc
+                )
+                VALUES (
+                    ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?,
+                    ?, ?, ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?, ?, ?,
+                    ?, ?
+                )
+                `,
+                [
+                    unitId,
+                    missionId,
+
+                    unit.latitude ?? null,
+                    unit.longitude ?? null,
+                    unit.altitude ?? null,
+
+                    unit.x ?? null,
+                    unit.y ?? null,
+                    unit.z ?? null,
+
+                    unit.heading_rad ?? null,
+                    unit.heading_deg ?? null,
+
+                    unit.vx ?? null,
+                    unit.vy ?? null,
+                    unit.vz ?? null,
+
+                    unit.speed_mps ?? null,
+
+                    unit.in_air ?? null,
+
+                    unit.fuel ?? null,
+
+                    unit.life ?? null,
+                    unit.life0 ?? null,
+                    unit.life_percent ?? null,
+
+                    unit.sim_time ?? 0,
+                    receivedAt
+                ]
+            );
+
+
+            await connection.execute(
+                `
+                INSERT INTO unit_state (
+                    unit_id,
+                    mission_id,
+
+                    latitude,
+                    longitude,
+                    altitude,
+
+                    x,
+                    y,
+                    z,
+
+                    heading_rad,
+                    heading_deg,
+
+                    vx,
+                    vy,
+                    vz,
+
+                    speed_mps,
+
+                    in_air,
+
+                    fuel,
+
+                    life,
+                    life0,
+                    life_percent,
+
+                    sim_time,
+                    updated_at_utc
+                )
+                VALUES (
+                    ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?,
+                    ?, ?, ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?, ?, ?,
+                    ?, ?
+                )
+                ON DUPLICATE KEY UPDATE
+                    mission_id = VALUES(mission_id),
+
+                    latitude = VALUES(latitude),
+                    longitude = VALUES(longitude),
+                    altitude = VALUES(altitude),
+
+                    x = VALUES(x),
+                    y = VALUES(y),
+                    z = VALUES(z),
+
+                    heading_rad = VALUES(heading_rad),
+                    heading_deg = VALUES(heading_deg),
+
+                    vx = VALUES(vx),
+                    vy = VALUES(vy),
+                    vz = VALUES(vz),
+
+                    speed_mps = VALUES(speed_mps),
+
+                    in_air = VALUES(in_air),
+
+                    fuel = VALUES(fuel),
+
+                    life = VALUES(life),
+                    life0 = VALUES(life0),
+                    life_percent = VALUES(life_percent),
+
+                    sim_time = VALUES(sim_time),
+                    updated_at_utc = VALUES(updated_at_utc)
+                `,
+                [
+                    unitId,
+                    missionId,
+
+                    unit.latitude ?? null,
+                    unit.longitude ?? null,
+                    unit.altitude ?? null,
+
+                    unit.x ?? null,
+                    unit.y ?? null,
+                    unit.z ?? null,
+
+                    unit.heading_rad ?? null,
+                    unit.heading_deg ?? null,
+
+                    unit.vx ?? null,
+                    unit.vy ?? null,
+                    unit.vz ?? null,
+
+                    unit.speed_mps ?? null,
+
+                    unit.in_air ?? null,
+
+                    unit.fuel ?? null,
+
+                    unit.life ?? null,
+                    unit.life0 ?? null,
+                    unit.life_percent ?? null,
+
+                    unit.sim_time ?? 0,
+                    receivedAt
+                ]
+            );
+        }
+
+
+        await connection.commit();
+
+    } catch (error) {
+
+        await connection.rollback();
+
+        throw error;
+
+    } finally {
+
+        connection.release();
+    }
+}
+
+
+async function saveEvent(
+    missionId,
+    msg,
+    receivedAt,
+    rawJson
+) {
+
+    const connection =
+        await pool.getConnection();
+
+
+    try {
+
+        await connection.beginTransaction();
+
+
+        let shooterUnitId = null;
+
+
+        if (msg.initiator) {
+
+            shooterUnitId =
+                await upsertUnit(
+                    connection,
+                    missionId,
+                    msg.initiator,
+                    receivedAt
+                );
+        }
+
+
+        let weaponId = null;
+
+
+        if (msg.weapon) {
+
+            weaponId =
+                await upsertWeapon(
+                    connection,
+                    missionId,
+                    msg.weapon,
+                    receivedAt
+                );
+        }
+
+
+        let targetUnitId = null;
+
+
+        if (
+            msg.target &amp;&amp;
+            msg.target.dcs_unit_id !== null &amp;&amp;
+            msg.target.dcs_unit_id !== undefined
+        ) {
+
+            targetUnitId =
+                await upsertUnit(
+                    connection,
+                    missionId,
+                    msg.target,
+                    receivedAt
+                );
+        }
+
+
+        await connection.execute(
+            `
+            INSERT INTO weapon_events (
+                mission_id,
+                source_sequence,
+                event_type,
+
+                event_time_utc,
+                sim_time,
+
+                weapon_id,
+
+                shooter_unit_id,
+                target_unit_id,
+
+                target_object_id,
+                target_name,
+                target_type_name,
+
+                weapon_name,
+
+                latitude,
+                longitude,
+                altitude,
+
+                raw_json
+            )
+            VALUES (
+                ?, ?, ?,
+                ?, ?,
+                ?,
+                ?, ?,
+                ?, ?, ?,
+                ?,
+                ?, ?, ?,
+                ?
+            )
+            ON DUPLICATE KEY UPDATE
+                id = id
+            `,
+            [
+                missionId,
+                msg.sequence ?? null,
+                msg.event_type || 'UNKNOWN',
+
+                receivedAt,
+                msg.event_time ?? msg.sim_time ?? 0,
+
+                weaponId,
+
+                shooterUnitId,
+                targetUnitId,
+
+                msg.target?.object_id
+                    ? String(msg.target.object_id)
+                    : null,
+
+                msg.target?.name ?? null,
+                msg.target?.type_name ?? null,
+
+                msg.weapon_name
+                    ?? msg.weapon?.display_name
+                    ?? msg.weapon?.type_name
+                    ?? null,
+
+                msg.target?.latitude
+                    ?? msg.weapon?.latitude
+                    ?? null,
+
+                msg.target?.longitude
+                    ?? msg.weapon?.longitude
+                    ?? null,
+
+                msg.target?.altitude
+                    ?? msg.weapon?.altitude
+                    ?? null,
+
+                rawJson
+            ]
+        );
+
+
+        await connection.commit();
+
+    } catch (error) {
+
+        await connection.rollback();
+
+        throw error;
+
+    } finally {
+
+        connection.release();
+    }
+}
+
+
+async function savePacket(
+    missionId,
+    msg,
+    receivedAt,
+    rawJson,
+    packetLength
+) {
+
+    await pool.execute(
+        `
+        INSERT INTO telemetry_packets (
+            mission_id,
+            source_sequence,
+            message_type,
+            received_at_utc,
+            packet_bytes,
+            raw_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+        `,
+        [
+            missionId,
+            msg.sequence ?? null,
+            msg.message_type ?? null,
+            receivedAt,
+            packetLength,
+            rawJson
+        ]
+    );
+}
+
+
+function validateMessage(msg) {
+
+    if (!msg) {
+        return false;
+    }
+
+    if (
+        msg.protocol !==
+        'dcs-telemetry'
+    ) {
+        return false;
+    }
+
+    if (
+        msg.protocol_version !== 1
+    ) {
+        return false;
+    }
+
+    if (!msg.message_type) {
+        return false;
+    }
+
+    if (!msg.mission_key) {
+        return false;
+    }
+
+    return true;
+}
+
+
+function checkSequence(msg) {
+
+    if (
+        typeof msg.sequence !== 'number'
+    ) {
+        return;
+    }
+
+
+    if (lastSequence === null) {
+        lastSequence =
+            msg.sequence;
+
+        return;
+    }
+
+
+    if (msg.sequence &lt;= lastSequence) {
+        duplicatePacketCount++;
+        return;
+    }
+
+
+    const difference =
+        msg.sequence - lastSequence - 1;
+
+
+    if (difference &gt; 0) {
+        lostSequenceCount += difference;
+
+        console.warn(
+            `[UDP LOSS] `
+            + `${difference} message(s) missing. `
+            + `previous=${lastSequence} `
+            + `current=${msg.sequence}`
+        );
+    }
+
+
+    lastSequence =
+        msg.sequence;
+}
+
+
+async function processMessage(
+    msg,
+    rawJson,
+    packetLength
+) {
+
+    const receivedAt =
+        utcDate();
+
+
+    if (!validateMessage(msg)) {
+
+        invalidPacketCount++;
+
+        return;
+    }
+
+
+    checkSequence(msg);
+
+
+    let missionId =
+        await getOrCreateMission(
+            msg,
+            receivedAt
+        );
+
+
+    if (
+        msg.message_type ===
+        'mission_end'
+    ) {
+
+        await updateMissionEnd(
+            msg,
+            receivedAt
+        );
+
+    } else if (
+        msg.message_type ===
+        'unit_snapshot'
+    ) {
+
+        await saveUnitSnapshot(
+            missionId,
+            msg,
+            receivedAt
+        );
+
+    } else if (
+        msg.message_type ===
+        'event'
+    ) {
+
+        await saveEvent(
+            missionId,
+            msg,
+            receivedAt,
+            rawJson
+        );
+    }
+
+
+    await savePacket(
+        missionId,
+        msg,
+        receivedAt,
+        rawJson,
+        packetLength
+    );
+}
+
+
+udp.on(
+    'message',
+    async (buffer, remote) =&gt; {
+
+        packetCount++;
+        packetBytes += buffer.length;
+
+
+        const rawJson =
+            buffer.toString('utf8');
+
+
+        let msg;
+
+        try {
+
+            msg =
+                JSON.parse(rawJson);
+
+        } catch (error) {
+
+            invalidPacketCount++;
+
+            console.error(
+                `[JSON ERROR] ${error.message}`
+            );
+
+            return;
+        }
+
+
+        try {
+
+            await processMessage(
+                msg,
+                rawJson,
+                buffer.length
+            );
+
+        } catch (error) {
+
+            console.error(
+                '[DATABASE ERROR]',
+                error
+            );
+        }
+    }
+);
+
+
+udp.on(
+    'error',
+    error =&gt; {
+
+        console.error(
+            '[UDP ERROR]',
+            error
+        );
+    }
+);
+
+
+udp.bind(
+    UDP_PORT,
+    UDP_HOST,
+    () =&gt; {
+
+        console.log(
+            `DCS telemetry collector `
+            + `listening on `
+            + `${UDP_HOST}:${UDP_PORT}`
+        );
+    }
+);
+
+
+setInterval(
+    () =&gt; {
+
+        console.log(
+            `[STATUS] `
+            + `packets=${packetCount} `
+            + `bytes=${packetBytes} `
+            + `invalid=${invalidPacketCount} `
+            + `duplicates=${duplicatePacketCount} `
+            + `sequence_loss=${lostSequenceCount}`
+        );
+
+    },
+    10000
+);
+
+
+async function shutdown() {
+
+    console.log(
+        'Stopping collector...'
+    );
+
+    udp.close();
+
+    await pool.end();
+
+    process.exit(0);
+}
+
+
+process.on(
+    'SIGINT',
+    shutdown
+);
+
+process.on(
+    'SIGTERM',
+    shutdown
+);
+</code></pre>
+<hr />
+<h1>15. Start the collector</h1>
+<p>From:</p>
+<pre><code class="language-text">dcs-telemetry\collector
+</code></pre>
+<p>run:</p>
+<pre><code class="language-bash">node index.js
+</code></pre>
+<p>Expected output:</p>
+<pre><code class="language-text">DCS telemetry collector listening on 0.0.0.0:30100
+</code></pre>
+<p>After DCS starts a mission:</p>
+<pre><code class="language-text">[MISSION] id=1 name=&quot;TelemetryTest&quot; key=&quot;DCS-SERVER-01-...&quot;
+</code></pre>
+<p>Then:</p>
+<pre><code class="language-text">[STATUS] packets=...
+</code></pre>
+<hr />
+<h1>16. Windows firewall</h1>
+<p>On the machine running Node:</p>
+<pre><code class="language-powershell">New-NetFirewallRule `
+    -DisplayName &quot;DCS Telemetry UDP 30100&quot; `
+    -Direction Inbound `
+    -Protocol UDP `
+    -LocalPort 30100 `
+    -Action Allow
+</code></pre>
+<p>If the collector runs on Linux:</p>
+<pre><code class="language-bash">sudo ufw allow 30100/udp
+</code></pre>
+<hr />
+<h1>17. Test UDP without DCS</h1>
+<p>On the collector machine:</p>
+<pre><code class="language-bash">node index.js
+</code></pre>
+<p>From another machine:</p>
+<pre><code class="language-bash">python -c &quot;import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(b'{\&quot;protocol\&quot;:\&quot;dcs-telemetry\&quot;,\&quot;protocol_version\&quot;:1,\&quot;message_type\&quot;:\&quot;mission_start\&quot;,\&quot;mission_key\&quot;:\&quot;TEST-1\&quot;,\&quot;mission_name\&quot;:\&quot;LOCAL TEST\&quot;,\&quot;sequence\&quot;:1,\&quot;sim_time\&quot;:0}',('192.168.10.20',30100))&quot;
+</code></pre>
+<p>Expected:</p>
+<pre><code class="language-text">[MISSION] id=1 name=&quot;LOCAL TEST&quot; key=&quot;TEST-1&quot;
+</code></pre>
+<p>This verifies:</p>
+<pre><code class="language-text">network
+UDP
+JSON
+Node.js
+MariaDB
+</code></pre>
+<p>without starting DCS.</p>
+<hr />
+<h1>18. Test the database</h1>
+<p>Run:</p>
+<pre><code class="language-bash">mysql -u dcs_collector -p dcs_aar
+</code></pre>
+<p>Then:</p>
+<pre><code class="language-sql">SELECT
+    id,
+    mission_key,
+    dcs_mission_name,
+    started_at_utc
+FROM missions
+ORDER BY id DESC;
+</code></pre>
+<p>You should see:</p>
+<pre><code class="language-text">1 | TEST-1 | LOCAL TEST | ...
+</code></pre>
+<hr />
+<h1>19. Test aircraft data</h1>
+<p>Start DCS.</p>
+<p>Join the test mission.</p>
+<p>Then:</p>
+<pre><code class="language-sql">SELECT
+    u.id,
+    u.dcs_unit_id,
+    u.dcs_object_id,
+    u.unit_name,
+    u.type_name,
+    u.player_name,
+    s.latitude,
+    s.longitude,
+    s.altitude,
+    s.heading_deg,
+    s.speed_mps,
+    s.updated_at_utc
+FROM units u
+JOIN unit_state s
+    ON s.unit_id = u.id
+ORDER BY u.id;
+</code></pre>
+<p>Example:</p>
+<pre><code class="language-text">id    dcs_unit_id    type_name     latitude     longitude
+12    3              F-16C_50      42.12345     42.54321
+13    4              F-15C        42.12411     42.55123
+</code></pre>
+<p>The important distinction is:</p>
+<pre><code class="language-text">DCS unit ID
+        ↓
+units.dcs_unit_id
+
+Database unit ID
+        ↓
+units.id
+</code></pre>
+<p>The database ID is used by foreign keys.</p>
+<p>The DCS ID is kept for direct comparison with DCS.</p>
+<hr />
+<h1>20. Test weapon data</h1>
+<p>Fire a missile.</p>
+<p>Run:</p>
+<pre><code class="language-sql">SELECT
+    we.id,
+    we.event_type,
+    we.event_time_utc,
+
+    w.dcs_weapon_object_id,
+    w.type_name,
+    w.display_name,
+
+    shooter.dcs_unit_id AS shooter_dcs_id,
+    shooter.unit_name AS shooter_name,
+
+    target.dcs_unit_id AS target_dcs_id,
+    target.unit_name AS target_name
+
+FROM weapon_events we
+
+LEFT JOIN weapons w
+    ON w.id = we.weapon_id
+
+LEFT JOIN units shooter
+    ON shooter.id = we.shooter_unit_id
+
+LEFT JOIN units target
+    ON target.id = we.target_unit_id
+
+ORDER BY we.id DESC
+
+LIMIT 50;
+</code></pre>
+<p>You should see entries similar to:</p>
+<pre><code class="language-text">SHOT
+AIM_120C
+F-16C-01
+</code></pre>
+<p>If the missile hits:</p>
+<pre><code class="language-text">HIT
+</code></pre>
+<p>should appear.</p>
+<p>If DCS sends a kill event:</p>
+<pre><code class="language-text">KILL
+</code></pre>
+<p>should appear.</p>
+<hr />
+<h1>21. Why the database keeps raw JSON</h1>
+<p>The table:</p>
+<pre><code class="language-text">telemetry_packets
+</code></pre>
+<p>stores the original UDP message.</p>
+<p>This is useful for verification.</p>
+<p>For example:</p>
+<pre><code class="language-sql">SELECT
+    id,
+    message_type,
+    source_sequence,
+    received_at_utc,
+    raw_json
+FROM telemetry_packets
+ORDER BY id DESC
+LIMIT 10;
+</code></pre>
+<p>If the SQL mapping code has a bug later, the original DCS data remains available.</p>
+<p>This is important when data accuracy has priority.</p>
+<hr />
+<h1>22. Detect UDP packet loss</h1>
+<p>The Lua script has:</p>
+<pre><code class="language-lua">Telemetry.sequence
+</code></pre>
+<p>The number increases for every outgoing message.</p>
+<p>Example:</p>
+<pre><code class="language-text">100
+101
+102
+103
+104
+</code></pre>
+<p>If Node receives:</p>
+<pre><code class="language-text">100
+101
+103
+104
+</code></pre>
+<p>it reports:</p>
+<pre><code class="language-text">[UDP LOSS] 1 message(s) missing
+</code></pre>
+<p>This does not prove that one aircraft state was lost.</p>
+<p>It proves that at least one telemetry message was not received.</p>
+<p>For unit state, the next snapshot can restore the current state.</p>
+<p>For combat events, the missing sequence is important.</p>
+<hr />
+<h1>23. PART 3 — SHOW THE DATA IN GRAFANA</h1>
+<h1>24. Install Grafana</h1>
+<p>You can install Grafana directly.</p>
+<p>For a simple test system, Docker is easier.</p>
+<p>Create:</p>
+<pre><code class="language-text">dcs-telemetry\
+    docker-compose.yml
+</code></pre>
+<h2>COPY PASTE CODE — docker-compose.yml</h2>
+<pre><code class="language-yaml">services:
+
+  mariadb:
+    image: mariadb:11.4
+    container_name: dcs-mariadb
+
+    restart: unless-stopped
+
+    environment:
+      MARIADB_ROOT_PASSWORD: CHANGE_ROOT_PASSWORD
+      MARIADB_DATABASE: dcs_aar
+      MARIADB_USER: dcs_collector
+      MARIADB_PASSWORD: CHANGE_COLLECTOR_PASSWORD
+
+    ports:
+      - &quot;3306:3306&quot;
+
+    volumes:
+      - mariadb_data:/var/lib/mysql
+
+      - ./db:/docker-entrypoint-initdb.d:ro
+
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: dcs-grafana
+
+    restart: unless-stopped
+
+    ports:
+      - &quot;3000:3000&quot;
+
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: CHANGE_GRAFANA_PASSWORD
+
+    volumes:
+      - grafana_data:/var/lib/grafana
+
+    depends_on:
+      - mariadb
+
+
+volumes:
+
+  mariadb_data:
+  grafana_data:
+</code></pre>
+<p>The official MySQL container supports database/user/password environment variables and initialization SQL files. The same deployment pattern can be used with MariaDB.</p>
+<p>For an existing MariaDB installation, do not start the <code>mariadb</code> Docker service.</p>
+<p>Run only Grafana.</p>
+<hr />
+<h1>25. Start Grafana and MariaDB</h1>
+<p>If using the Docker database:</p>
+<pre><code class="language-bash">docker compose up -d
+</code></pre>
+<p>Check:</p>
+<pre><code class="language-bash">docker compose ps
+</code></pre>
+<p>Expected:</p>
+<pre><code class="language-text">dcs-mariadb
+dcs-grafana
+</code></pre>
+<p>Check Grafana:</p>
+<pre><code class="language-text">http://192.168.10.20:3000
+</code></pre>
+<hr />
+<h1>26. Configure the Grafana MySQL data source</h1>
+<p>In Grafana:</p>
+<pre><code class="language-text">Connections
+    ↓
+Add new connection
+    ↓
+MySQL
+</code></pre>
+<p>Use:</p>
+<pre><code class="language-text">Host:
+mariadb:3306
+</code></pre>
+<p>if Grafana and MariaDB are both in the Docker Compose network.</p>
+<p>Use:</p>
+<pre><code class="language-text">192.168.10.20:3306
+</code></pre>
+<p>if MariaDB is external.</p>
+<p>Database:</p>
+<pre><code class="language-text">dcs_aar
+</code></pre>
+<p>User:</p>
+<pre><code class="language-text">dcs_collector
+</code></pre>
+<p>Password:</p>
+<pre><code class="language-text">CHANGE_COLLECTOR_PASSWORD
+</code></pre>
+<p>Grafana has native MySQL support, including MariaDB.</p>
+<p>Click:</p>
+<pre><code class="language-text">Save &amp; test
+</code></pre>
+<p>You should get:</p>
+<pre><code class="language-text">Database Connection OK
+</code></pre>
+<hr />
+<h1>27. Grafana live aircraft map</h1>
+<p>Create:</p>
+<pre><code class="language-text">Dashboard
+    ↓
+Add visualization
+</code></pre>
+<p>Select:</p>
+<pre><code class="language-text">Geomap
+</code></pre>
+<p>Use this SQL.</p>
+<h2>COPY PASTE CODE — live aircraft query</h2>
+<pre><code class="language-sql">SELECT
+    u.id AS unit_id,
+    u.dcs_unit_id,
+    u.unit_name,
+    u.type_name,
+    u.player_name,
+
+    CASE
+        WHEN u.coalition_id = 1 THEN 'RED'
+        WHEN u.coalition_id = 2 THEN 'BLUE'
+        ELSE 'NEUTRAL'
+    END AS coalition,
+
+    s.latitude,
+    s.longitude,
+    s.altitude,
+
+    s.heading_deg,
+    s.speed_mps,
+
+    s.updated_at_utc AS time
+
+FROM unit_state s
+
+JOIN units u
+    ON u.id = s.unit_id
+
+WHERE
+    s.latitude IS NOT NULL
+    AND s.longitude IS NOT NULL
+
+ORDER BY
+    s.updated_at_utc DESC;
+</code></pre>
+<p>Configure the Geomap location mode:</p>
+<pre><code class="language-text">Location mode:
+Coords
+</code></pre>
+<p>Latitude:</p>
+<pre><code class="language-text">latitude
+</code></pre>
+<p>Longitude:</p>
+<pre><code class="language-text">longitude
+</code></pre>
+<p>The Grafana Geomap supports coordinate fields and marker layers. It also supports route layers for aircraft tracks.</p>
+<hr />
+<h1>28. Live aircraft table</h1>
+<p>Create another Grafana panel.</p>
+<p>Visualization:</p>
+<pre><code class="language-text">Table
+</code></pre>
+<p>SQL:</p>
+<pre><code class="language-sql">SELECT
+    u.dcs_unit_id AS DCS_ID,
+    u.unit_name AS Aircraft,
+    u.type_name AS Type,
+
+    CASE
+        WHEN u.coalition_id = 1 THEN 'RED'
+        WHEN u.coalition_id = 2 THEN 'BLUE'
+        ELSE 'NEUTRAL'
+    END AS Coalition,
+
+    u.player_name AS Player,
+
+    ROUND(s.altitude, 1) AS Altitude_m,
+    ROUND(s.speed_mps * 1.943844, 1) AS Speed_kt,
+    ROUND(s.heading_deg, 1) AS Heading_deg,
+
+    ROUND(s.latitude, 6) AS Latitude,
+    ROUND(s.longitude, 6) AS Longitude,
+
+    ROUND(s.fuel * 100, 1) AS Fuel_percent,
+
+    ROUND(s.life_percent * 100, 1) AS Life_percent,
+
+    s.updated_at_utc AS Updated
+
+FROM unit_state s
+
+JOIN units u
+    ON u.id = s.unit_id
+
+ORDER BY
+    u.coalition_id,
+    u.unit_name;
+</code></pre>
+<hr />
+<h1>29. Aircraft track</h1>
+<p>For AAR, use <code>unit_state_history</code>.</p>
+<p>SQL:</p>
+<pre><code class="language-sql">SELECT
+    h.recorded_at_utc AS time,
+
+    u.unit_name,
+    u.type_name,
+    u.dcs_unit_id,
+
+    h.latitude,
+    h.longitude,
+
+    h.altitude,
+    h.heading_deg,
+    h.speed_mps
+
+FROM unit_state_history h
+
+JOIN units u
+    ON u.id = h.unit_id
+
+WHERE
+    $__timeFilter(h.recorded_at_utc)
+
+ORDER BY
+    h.recorded_at_utc ASC;
+</code></pre>
+<p>In Grafana:</p>
+<pre><code class="language-text">Geomap
+    ↓
+Add layer
+    ↓
+Route
+</code></pre>
+<p>Use:</p>
+<pre><code class="language-text">Location mode: Coords
+Latitude: latitude
+Longitude: longitude
+</code></pre>
+<p>Grafana Geomap provides a Route layer specifically for rendering location data as a route.</p>
+<p>For one aircraft, add a Grafana variable.</p>
+<hr />
+<h1>30. Grafana aircraft variable</h1>
+<p>Create a dashboard variable:</p>
+<pre><code class="language-text">Dashboard settings
+    ↓
+Variables
+    ↓
+Add variable
+</code></pre>
+<p>Name:</p>
+<pre><code class="language-text">aircraft
+</code></pre>
+<p>Query:</p>
+<pre><code class="language-sql">SELECT
+    u.id AS __value,
+    CONCAT(
+        u.unit_name,
+        ' - ',
+        u.type_name
+    ) AS __text
+
+FROM units u
+
+WHERE
+    u.mission_id = (
+        SELECT MAX(id)
+        FROM missions
+    )
+
+ORDER BY
+    u.unit_name;
+</code></pre>
+<p>Then use:</p>
+<pre><code class="language-sql">SELECT
+    h.recorded_at_utc AS time,
+
+    h.latitude,
+    h.longitude,
+
+    h.altitude,
+    h.heading_deg,
+    h.speed_mps
+
+FROM unit_state_history h
+
+WHERE
+    h.unit_id = $aircraft
+
+    AND $__timeFilter(
+        h.recorded_at_utc
+    )
+
+ORDER BY
+    h.recorded_at_utc ASC;
+</code></pre>
+<p>This lets you select:</p>
+<pre><code class="language-text">F-16C-01
+F-15C-02
+MiG-29-01
+</code></pre>
+<p>and see the selected aircraft track.</p>
+<hr />
+<h1>31. Weapon event table</h1>
+<p>Create a Grafana Table panel.</p>
+<h2>COPY PASTE CODE</h2>
+<pre><code class="language-sql">SELECT
+    we.event_time_utc AS time,
+
+    we.event_type AS Event,
+
+    shooter.unit_name AS Shooter,
+    shooter.type_name AS Shooter_Type,
+
+    w.type_name AS Weapon,
+    w.display_name AS Weapon_Display,
+
+    target.unit_name AS Target,
+    target.type_name AS Target_Type,
+
+    ROUND(
+        we.latitude,
+        6
+    ) AS Latitude,
+
+    ROUND(
+        we.longitude,
+        6
+    ) AS Longitude,
+
+    we.sim_time AS DCS_Sim_Time
+
+FROM weapon_events we
+
+LEFT JOIN units shooter
+    ON shooter.id = we.shooter_unit_id
+
+LEFT JOIN weapons w
+    ON w.id = we.weapon_id
+
+LEFT JOIN units target
+    ON target.id = we.target_unit_id
+
+WHERE
+    $__timeFilter(
+        we.event_time_utc
+    )
+
+ORDER BY
+    we.event_time_utc ASC;
+</code></pre>
+<p>This gives an AAR event list:</p>
+<pre><code class="language-text">10:21:12 SHOT       F-16C-01 AIM-120C
+10:21:28 HIT        F-16C-01 AIM-120C MiG-29-01
+10:21:29 KILL       F-16C-01 AIM-120C MiG-29-01
+</code></pre>
+<hr />
+<h1>32. Shots by weapon type</h1>
+<p>Use a Bar Chart.</p>
+<pre><code class="language-sql">SELECT
+    COALESCE(
+        w.type_name,
+        we.weapon_name,
+        'UNKNOWN'
+    ) AS weapon,
+
+    COUNT(*) AS shots
+
+FROM weapon_events we
+
+LEFT JOIN weapons w
+    ON w.id = we.weapon_id
+
+WHERE
+    we.event_type = 'SHOT'
+
+    AND $__timeFilter(
+        we.event_time_utc
+    )
+
+GROUP BY
+    COALESCE(
+        w.type_name,
+        we.weapon_name,
+        'UNKNOWN'
+    )
+
+ORDER BY
+    shots DESC;
+</code></pre>
+<hr />
+<h1>33. Hits by weapon type</h1>
+<pre><code class="language-sql">SELECT
+    COALESCE(
+        w.type_name,
+        we.weapon_name,
+        'UNKNOWN'
+    ) AS weapon,
+
+    COUNT(*) AS hits
+
+FROM weapon_events we
+
+LEFT JOIN weapons w
+    ON w.id = we.weapon_id
+
+WHERE
+    we.event_type = 'HIT'
+
+    AND $__timeFilter(
+        we.event_time_utc
+    )
+
+GROUP BY
+    COALESCE(
+        w.type_name,
+        we.weapon_name,
+        'UNKNOWN'
+    )
+
+ORDER BY
+    hits DESC;
+</code></pre>
+<hr />
+<h1>34. Kills by player</h1>
+<pre><code class="language-sql">SELECT
+    COALESCE(
+        shooter.player_name,
+        shooter.unit_name,
+        'AI'
+    ) AS player,
+
+    COUNT(*) AS kills
+
+FROM weapon_events we
+
+JOIN units shooter
+    ON shooter.id = we.shooter_unit_id
+
+WHERE
+    we.event_type = 'KILL'
+
+    AND $__timeFilter(
+        we.event_time_utc
+    )
+
+GROUP BY
+    COALESCE(
+        shooter.player_name,
+        shooter.unit_name,
+        'AI'
+    )
+
+ORDER BY
+    kills DESC;
+</code></pre>
+<hr />
+<h1>35. Aircraft status</h1>
+<p>Use a Stat panel for:</p>
+<pre><code class="language-text">Aircraft count
+</code></pre>
+<pre><code class="language-sql">SELECT
+    COUNT(*) AS aircraft_count
+FROM unit_state;
+</code></pre>
+<p>Blue aircraft:</p>
+<pre><code class="language-sql">SELECT
+    COUNT(*) AS blue_aircraft
+FROM unit_state s
+
+JOIN units u
+    ON u.id = s.unit_id
+
+WHERE
+    u.coalition_id = 2;
+</code></pre>
+<p>Red aircraft:</p>
+<pre><code class="language-sql">SELECT
+    COUNT(*) AS red_aircraft
+FROM unit_state s
+
+JOIN units u
+    ON u.id = s.unit_id
+
+WHERE
+    u.coalition_id = 1;
+</code></pre>
+<hr />
+<h1>36. Mission statistics</h1>
+<h2>Aircraft spawned</h2>
+<pre><code class="language-sql">SELECT
+    COUNT(*) AS aircraft
+FROM units
+WHERE
+    mission_id = (
+        SELECT MAX(id)
+        FROM missions
+    );
+</code></pre>
+<h2>Weapons fired</h2>
+<pre><code class="language-sql">SELECT
+    COUNT(*) AS shots
+FROM weapon_events
+WHERE
+    mission_id = (
+        SELECT MAX(id)
+        FROM missions
+    )
+    AND event_type = 'SHOT';
+</code></pre>
+<h2>Hits</h2>
+<pre><code class="language-sql">SELECT
+    COUNT(*) AS hits
+FROM weapon_events
+WHERE
+    mission_id = (
+        SELECT MAX(id)
+        FROM missions
+    )
+    AND event_type = 'HIT';
+</code></pre>
+<h2>Kills</h2>
+<pre><code class="language-sql">SELECT
+    COUNT(*) AS kills
+FROM weapon_events
+WHERE
+    mission_id = (
+        SELECT MAX(id)
+        FROM missions
+    )
+    AND event_type = 'KILL';
+</code></pre>
+<hr />
+<h1>37. Complete AAR dashboard</h1>
+<p>A useful first Grafana dashboard is:</p>
+<pre><code class="language-text">┌────────────────────────────────────────────────────────────┐
+│                 DCS AFTER ACTION REVIEW                    │
+├──────────────┬──────────────┬──────────────┬──────────────┤
+│ Aircraft     │ Shots        │ Hits         │ Kills        │
+│ 24           │ 37           │ 19           │ 12           │
+├──────────────┴──────────────┴──────────────┴──────────────┤
+│                                                            │
+│                    AIRCRAFT MAP                            │
+│                                                            │
+│     ● F-16C-01                                             │
+│                  ● MiG-29-01                               │
+│        ───────────── track                                  │
+│                                                            │
+├────────────────────────────────────────────────────────────┤
+│                    WEAPON EVENTS                           │
+│                                                            │
+│ TIME       EVENT     SHOOTER       WEAPON      TARGET      │
+│ 12:01:03   SHOT      F-16C-01      AIM-120C                │
+│ 12:01:17   HIT       F-16C-01      AIM-120C    MiG-29      │
+│ 12:01:18   KILL      F-16C-01      AIM-120C    MiG-29      │
+├────────────────────────────────────────────────────────────┤
+│                    AIRCRAFT TABLE                          │
+│                                                            │
+│ DCS ID   NAME       TYPE       ALT       SPEED     HDG     │
+│ 3        F-16C-01   F-16C      25000     430       270     │
+│ 4        F-15C-01   F-15C      28000     450       180     │
+└────────────────────────────────────────────────────────────┘
+</code></pre>
+<hr />
+<h1>38. Data accuracy rules</h1>
+<p>Use these rules.</p>
+<h2>Rule 1 — Never use only the aircraft name</h2>
+<p>Do not identify an aircraft only by:</p>
+<pre><code class="language-text">unit_name
+</code></pre>
+<p>Use:</p>
+<pre><code class="language-text">mission_id
++
+dcs_unit_id
+</code></pre>
+<p>The database uses:</p>
+<pre><code class="language-sql">UNIQUE (
+    mission_id,
+    dcs_unit_id
+)
+</code></pre>
+<hr />
+<h2>Rule 2 — Keep the DCS ID</h2>
+<p>Keep:</p>
+<pre><code class="language-text">dcs_unit_id
+</code></pre>
+<p>even when the database has:</p>
+<pre><code class="language-text">units.id
+</code></pre>
+<p>This lets you compare database data with DCS logs and DCS mission data.</p>
+<hr />
+<h2>Rule 3 — Keep the weapon object ID</h2>
+<p>For a weapon event:</p>
+<pre><code class="language-text">weapon object
+        ↓
+weapon.id_
+        ↓
+weapons.dcs_weapon_object_id
+</code></pre>
+<p>Then:</p>
+<pre><code class="language-text">weapon_events.weapon_id
+        ↓
+weapons.id
+</code></pre>
+<p>This separates:</p>
+<pre><code class="language-text">weapon type
+</code></pre>
+<p>from:</p>
+<pre><code class="language-text">individual weapon object
+</code></pre>
+<hr />
+<h2>Rule 4 — Store DCS simulation time</h2>
+<p>DCS <code>timer.getTime()</code> is model time in seconds since the mission started and can pause with the simulation.</p>
+<p>Therefore every state record stores:</p>
+<pre><code class="language-text">sim_time
+</code></pre>
+<p>and every database record also stores:</p>
+<pre><code class="language-text">recorded_at_utc
+</code></pre>
+<p>This gives two different clocks:</p>
+<pre><code class="language-text">DCS clock:
+sim_time
+
+Real server clock:
+recorded_at_utc
+</code></pre>
+<p>This is important for AAR.</p>
+<hr />
+<h1>39. Accuracy versus speed</h1>
+<p>The system uses two data paths.</p>
+<h3>State data</h3>
+<pre><code class="language-text">DCS
+ ↓
+0.5 second snapshot
+ ↓
+UDP
+ ↓
+MariaDB
+</code></pre>
+<p>This produces:</p>
+<pre><code class="language-text">2 samples / second / aircraft
+</code></pre>
+<h3>Event data</h3>
+<pre><code class="language-text">DCS event
+ ↓
+immediate UDP
+ ↓
+MariaDB
+</code></pre>
+<p>This produces event records when DCS creates them.</p>
+<p>Therefore:</p>
+<pre><code class="language-text">aircraft position
+    = sampled data
+
+shot/hit/kill
+    = event data
+</code></pre>
+<p>Do not try to reconstruct a weapon event only from aircraft position.</p>
+<p>Use the DCS event.</p>
+<p>DCS explicitly provides shot and hit event objects.</p>
+<hr />
+<h1>40. Recommended initial sample rate</h1>
+<p>Start with:</p>
+<pre><code class="language-lua">SAMPLE_INTERVAL = 0.5
+</code></pre>
+<p>This is:</p>
+<pre><code class="language-text">2 Hz
+</code></pre>
+<p>For a local dedicated server, test:</p>
+<pre><code class="language-text">0.5
+</code></pre>
+<p>then:</p>
+<pre><code class="language-text">0.25
+</code></pre>
+<p>for:</p>
+<pre><code class="language-text">4 Hz
+</code></pre>
+<p>Do not start with:</p>
+<pre><code class="language-text">0.01
+</code></pre>
+<p>The SQL database would receive a very large amount of historical data.</p>
+<p>For example:</p>
+<pre><code class="language-text">50 aircraft
+× 2 samples/sec
+× 3600 sec
+=
+360,000 state rows/hour
+</code></pre>
+<p>At 4 Hz:</p>
+<pre><code class="language-text">50
+× 4
+× 3600
+=
+720,000 rows/hour
+</code></pre>
+<p>This is why <code>unit_state</code> and <code>unit_state_history</code> are separate.</p>
+<p><code>unit_state</code> contains the current state.</p>
+<p><code>unit_state_history</code> contains AAR history.</p>
+<hr />
+<h1>41. Database retention</h1>
+<p>For long-running servers, add a retention process.</p>
+<p>Example:</p>
+<pre><code class="language-sql">DELETE FROM unit_state_history
+WHERE recorded_at_utc &lt;
+    UTC_TIMESTAMP() - INTERVAL 90 DAY;
+</code></pre>
+<p>But for AAR, it is usually better to keep complete mission history and remove old data by mission.</p>
+<p>Example:</p>
+<pre><code class="language-sql">DELETE FROM missions
+WHERE started_at_utc &lt;
+    UTC_TIMESTAMP() - INTERVAL 180 DAY;
+</code></pre>
+<p>Because the foreign keys use:</p>
+<pre><code class="language-text">ON DELETE CASCADE
+</code></pre>
+<p>the related data can also be deleted.</p>
+<p>Test retention on a copy of the database first.</p>
+<hr />
+<h1>42. Optional mission archive</h1>
+<p>For important missions, export the mission data.</p>
+<p>Example:</p>
+<pre><code class="language-bash">mysqldump \
+    --single-transaction \
+    --routines \
+    dcs_aar \
+    &gt; dcs_aar_backup.sql
+</code></pre>
+<p>For a specific mission, use:</p>
+<pre><code class="language-sql">SELECT *
+FROM missions
+WHERE id = 123;
+</code></pre>
+<p>Then export related tables.</p>
+<hr />
+<h1>43. Verification procedure</h1>
+<p>Use this exact test.</p>
+<h2>Test 1 — DCS starts</h2>
+<p>Start the dedicated server.</p>
+<p>Expected:</p>
+<pre><code class="language-text">[DCS TELEMETRY] UDP socket ready
+[DCS TELEMETRY] Mission started
+[DCS TELEMETRY] Started
+</code></pre>
+<hr />
+<h2>Test 2 — Node receives</h2>
+<p>Expected:</p>
+<pre><code class="language-text">DCS telemetry collector listening on 0.0.0.0:30100
+</code></pre>
+<p>Then:</p>
+<pre><code class="language-text">[MISSION] id=1 ...
+</code></pre>
+<hr />
+<h2>Test 3 — Database receives mission</h2>
+<p>Run:</p>
+<pre><code class="language-sql">SELECT
+    *
+FROM missions
+ORDER BY id DESC
+LIMIT 1;
+</code></pre>
+<p>Expected:</p>
+<pre><code class="language-text">id = 1
+dcs_mission_name = your mission
+started_at_utc = current UTC time
+</code></pre>
+<hr />
+<h2>Test 4 — Aircraft appears</h2>
+<p>Spawn one aircraft.</p>
+<p>Run:</p>
+<pre><code class="language-sql">SELECT
+    dcs_unit_id,
+    unit_name,
+    type_name
+FROM units;
+</code></pre>
+<p>Expected:</p>
+<pre><code class="language-text">3 | Test-F16 | F-16C_50
+</code></pre>
+<hr />
+<h2>Test 5 — Aircraft moves</h2>
+<p>Fly the aircraft.</p>
+<p>Run:</p>
+<pre><code class="language-sql">SELECT
+    latitude,
+    longitude,
+    altitude,
+    heading_deg,
+    speed_mps,
+    updated_at_utc
+FROM unit_state
+WHERE unit_id = (
+    SELECT id
+    FROM units
+    ORDER BY id DESC
+    LIMIT 1
+);
+</code></pre>
+<p>The values must change.</p>
+<hr />
+<h2>Test 6 — History appears</h2>
+<p>Run:</p>
+<pre><code class="language-sql">SELECT
+    COUNT(*)
+FROM unit_state_history;
+</code></pre>
+<p>Wait 10 seconds.</p>
+<p>Run it again.</p>
+<p>The count must increase.</p>
+<hr />
+<h2>Test 7 — Fire weapon</h2>
+<p>Fire one missile.</p>
+<p>Run:</p>
+<pre><code class="language-sql">SELECT
+    event_type,
+    weapon_name,
+    sim_time
+FROM weapon_events
+ORDER BY id DESC
+LIMIT 10;
+</code></pre>
+<p>Expected:</p>
+<pre><code class="language-text">SHOT
+AIM-120C
+...
+</code></pre>
+<hr />
+<h2>Test 8 — Hit target</h2>
+<p>If the weapon hits:</p>
+<pre><code class="language-sql">SELECT
+    event_type,
+    weapon_name,
+    target_name,
+    target_type_name
+FROM weapon_events
+WHERE event_type = 'HIT'
+ORDER BY id DESC
+LIMIT 10;
+</code></pre>
+<p>Expected:</p>
+<pre><code class="language-text">HIT
+AIM-120C
+Target-1
+...
+</code></pre>
+<hr />
+<h2>Test 9 — Grafana</h2>
+<p>Open:</p>
+<pre><code class="language-text">http://192.168.10.20:3000
+</code></pre>
+<p>Open the dashboard.</p>
+<p>You must see:</p>
+<pre><code class="language-text">aircraft marker
+</code></pre>
+<p>Move the aircraft.</p>
+<p>The marker must update.</p>
+<p>Fire a weapon.</p>
+<p>The event table must show:</p>
+<pre><code class="language-text">SHOT
+</code></pre>
+<hr />
+<h1>44. SQL verification queries</h1>
+<h2>Current aircraft</h2>
+<pre><code class="language-sql">SELECT
+    u.id,
+    u.dcs_unit_id,
+    u.dcs_object_id,
+    u.unit_name,
+    u.type_name,
+    u.player_name,
+
+    s.latitude,
+    s.longitude,
+    s.altitude,
+
+    s.heading_deg,
+    s.speed_mps,
+
+    s.updated_at_utc
+
+FROM units u
+
+JOIN unit_state s
+    ON s.unit_id = u.id
+
+ORDER BY
+    u.id;
+</code></pre>
+<h2>Last 20 events</h2>
+<pre><code class="language-sql">SELECT
+    we.id,
+    we.event_type,
+    we.event_time_utc,
+    we.sim_time,
+
+    shooter.unit_name AS shooter,
+    w.type_name AS weapon,
+    target.unit_name AS target
+
+FROM weapon_events we
+
+LEFT JOIN units shooter
+    ON shooter.id = we.shooter_unit_id
+
+LEFT JOIN weapons w
+    ON w.id = we.weapon_id
+
+LEFT JOIN units target
+    ON target.id = we.target_unit_id
+
+ORDER BY
+    we.id DESC
+
+LIMIT 20;
+</code></pre>
+<h2>Mission packet count</h2>
+<pre><code class="language-sql">SELECT
+    mission_id,
+    COUNT(*) AS packets,
+    SUM(packet_bytes) AS bytes
+FROM telemetry_packets
+GROUP BY mission_id
+ORDER BY mission_id DESC;
+</code></pre>
+<h2>Event count</h2>
+<pre><code class="language-sql">SELECT
+    mission_id,
+    event_type,
+    COUNT(*) AS count
+FROM weapon_events
+GROUP BY
+    mission_id,
+    event_type
+ORDER BY
+    mission_id,
+    event_type;
+</code></pre>
+<hr />
+<h1>45. What the final data model gives you</h1>
+<p>The important relationships are:</p>
+<pre><code class="language-text">MISSION
+   │
+   ├── UNIT
+   │     │
+   │     ├── PLAYER
+   │     │
+   │     ├── CURRENT STATE
+   │     │
+   │     └── STATE HISTORY
+   │
+   ├── WEAPON
+   │
+   └── WEAPON EVENT
+          │
+          ├── SHOOTER UNIT
+          │
+          ├── WEAPON
+          │
+          └── TARGET UNIT
+</code></pre>
+<p>Example:</p>
+<pre><code class="language-text">Mission 15
+    │
+    ├── Unit 104
+    │      DCS ID: 27
+    │      Name: F16-01
+    │      Player: PilotOne
+    │
+    ├── Weapon 201
+    │      DCS object ID: 874321
+    │      Type: AIM-120C
+    │
+    └── Event 9001
+           Type: SHOT
+           Shooter: Unit 104
+           Weapon: Weapon 201
+</code></pre>
+<p>Then:</p>
+<pre><code class="language-text">Event 9002
+    Type: HIT
+    Shooter: Unit 104
+    Weapon: Weapon 201
+    Target: Unit 109
+</code></pre>
+<p>Then:</p>
+<pre><code class="language-text">Event 9003
+    Type: KILL
+    Shooter: Unit 104
+    Weapon: Weapon 201
+    Target: Unit 109
+</code></pre>
+<p>This is the structure needed for an AAR system.</p>
+<hr />
+<h1>46. DCS log verification</h1>
+<p>The DCS script also writes errors and status messages to the DCS log.</p>
+<p>Typical location:</p>
+<pre><code class="language-text">Saved Games\DCS\Logs\dcs.log
+</code></pre>
+<p>Search for:</p>
+<pre><code class="language-text">DCS TELEMETRY
+</code></pre>
+<p>PowerShell:</p>
+<pre><code class="language-powershell">Select-String `
+    -Path &quot;$env:USERPROFILE\Saved Games\DCS\Logs\dcs.log&quot; `
+    -Pattern &quot;DCS TELEMETRY&quot;
+</code></pre>
+<p>For Open Beta or another Saved Games directory, change the path.</p>
+<hr />
+<h1>47. Recommended directory layout</h1>
+<p>Final layout:</p>
+<pre><code class="language-text">dcs-telemetry/
+│
+├── docker-compose.yml
+│
+├── db/
+│   └── 001_schema.sql
+│
+└── collector/
+    ├── package.json
+    ├── package-lock.json
+    ├── .env
+    └── index.js
+</code></pre>
+<p>DCS server:</p>
+<pre><code class="language-text">DCS World/
+│
+├── Scripts/
+│   └── MissionScripting.lua
+│
+└── Telemetry/
+    └── Telemetry.lua
+</code></pre>
+<hr />
+<h1>48. Network layout</h1>
+<p>Recommended:</p>
+<pre><code class="language-text">                 LAN
+                  │
+       ┌──────────┴──────────┐
+       │                     │
+       ▼                     ▼
+
+192.168.10.10           192.168.10.20
+DCS SERVER              DATA SERVER
+                        │
+                        ├── Node.js
+                        │   UDP 30100
+                        │
+                        ├── MariaDB
+                        │   TCP 3306
+                        │
+                        └── Grafana
+                            TCP 3000
+</code></pre>
+<p>DCS needs:</p>
+<pre><code class="language-text">UDP outbound
+192.168.10.20:30100
+</code></pre>
+<p>The collector needs:</p>
+<pre><code class="language-text">UDP inbound
+0.0.0.0:30100
+</code></pre>
+<p>Grafana needs:</p>
+<pre><code class="language-text">TCP 3000
+</code></pre>
+<p>The collector needs:</p>
+<pre><code class="language-text">TCP 3306
+</code></pre>
+<p>to MariaDB.</p>
+<hr />
+<h1>49. Why this design uses UDP</h1>
+<p>UDP is used only between:</p>
+<pre><code class="language-text">DCS
+</code></pre>
+<p>and:</p>
+<pre><code class="language-text">collector
+</code></pre>
+<p>This keeps the DCS mission script simple.</p>
+<p>LuaSocket supports UDP sockets with <code>socket.udp()</code> and <code>sendto()</code>.</p>
+<p>The database path is not UDP:</p>
+<pre><code class="language-text">DCS
+  ↓ UDP
+Node
+  ↓ MySQL
+MariaDB
+  ↓ SQL
+Grafana
+</code></pre>
+<p>The Node process is the reliability boundary.</p>
+<p>If the UDP packet is received, Node writes it to MariaDB.</p>
+<p>If the UDP packet is lost, the DCS mission does not block while waiting for the database.</p>
+<hr />
+<h1>50. Important AAR limitation</h1>
+<p>A UDP packet loss can lose an event.</p>
+<p>For example:</p>
+<pre><code class="language-text">SHOT sequence 100
+HIT  sequence 101
+KILL sequence 102
+</code></pre>
+<p>If sequence 101 is lost:</p>
+<pre><code class="language-text">SHOT 100
+KILL 102
+</code></pre>
+<p>The database cannot recreate the missing DCS event with certainty.</p>
+<p>The collector can detect:</p>
+<pre><code class="language-text">sequence gap
+</code></pre>
+<p>but it cannot invent the missing event.</p>
+<p>This is why the database stores:</p>
+<pre><code class="language-text">source_sequence
+</code></pre>
+<p>and:</p>
+<pre><code class="language-text">telemetry_packets
+</code></pre>
+<p>For the highest AAR accuracy, keep the original DCS logs and this raw telemetry table together.</p>
+<hr />
+<h1>51. Current implementation scope</h1>
+<p>This first implementation collects:</p>
+<pre><code class="language-text">AIRCRAFT
+├── DCS unit ID
+├── runtime object ID
+├── name
+├── type
+├── display name
+├── group
+├── callsign
+├── coalition
+├── country
+├── player
+├── XYZ
+├── latitude
+├── longitude
+├── altitude
+├── heading
+├── velocity
+├── speed
+├── fuel
+├── life
+└── in-air state
+</code></pre>
+<p>Combat:</p>
+<pre><code class="language-text">EVENTS
+├── SHOT
+├── HIT
+├── KILL
+├── SHOOTING_START
+├── SHOOTING_END
+├── TAKEOFF
+├── LAND
+├── CRASH
+├── DEAD
+├── PILOT_DEAD
+├── BIRTH
+├── ENGINE_STARTUP
+├── ENGINE_SHUTDOWN
+├── UNIT_LOST
+└── WEAPON_DROP
+</code></pre>
+<p>Weapons:</p>
+<pre><code class="language-text">WEAPON
+├── DCS runtime object ID
+├── type name
+├── display name
+├── latitude
+├── longitude
+└── altitude
+</code></pre>
+<p>This gives the base needed for a DCS AAR system.</p>
+<hr />
+<h1>52. First test target</h1>
+<p>Use a very small mission first.</p>
+<p>Create:</p>
+<pre><code class="language-text">BLUE
+    F-16C
+        F16-01
+
+RED
+    MiG-29
+        MIG29-01
+</code></pre>
+<p>Start the server.</p>
+<p>Verify:</p>
+<pre><code class="language-text">1. Mission row exists.
+2. Two unit rows exist.
+3. Unit state rows update.
+4. Unit history increases.
+5. Player name appears.
+6. Aircraft moves on Grafana.
+7. SHOT event appears.
+8. HIT event appears.
+9. KILL event appears.
+10. DCS sequence numbers increase.
+11. No SQL errors appear.
+</code></pre>
+<p>Do not add a large mission until this test passes.</p>
+<hr />
+<h1>53. Useful DCS API points used by this implementation</h1>
+<p>The implementation uses documented DCS scripting functions for unit discovery and object data. DCS <code>Unit</code> objects expose <code>getID</code>, <code>getObjectID</code>, <code>getTypeName</code>, <code>getPoint</code>, <code>getPosition</code>, <code>getVelocity</code>, <code>getPlayerName</code>, <code>getLife</code>, <code>getFuel</code>, coalition and country functions.</p>
+<p>DCS <code>getPosition()</code> returns the object position plus forward, up and right orientation vectors. The forward vector can be used to calculate heading.</p>
+<p>DCS weapon objects expose type, descriptor, position and launcher/target information.</p>
+<p>DCS event handlers provide the weapon and target objects needed for event-level AAR.</p>
+<p>Grafana can query the resulting MariaDB data directly and use latitude/longitude fields for the Geomap panel.</p>
+</body>
+</html>
